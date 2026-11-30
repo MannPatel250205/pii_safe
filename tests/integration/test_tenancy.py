@@ -63,7 +63,7 @@ def test_v3_database_upgrades_into_default_tenant(tmp_path, monkeypatch):
     g.close()
 
     c = sqlite3.connect(st / "piisafe.db")
-    assert c.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("4",)
+    assert c.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone() == ("5",)
     assert c.execute("SELECT DISTINCT tenant_id FROM audit").fetchall() == [("default",)]
     assert c.execute("SELECT name FROM sqlite_master WHERE name LIKE '%_v3'").fetchall() == []
     assert c.execute("PRAGMA foreign_key_check").fetchall() == []

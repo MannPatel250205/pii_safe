@@ -443,11 +443,12 @@ export function audit(root, ctx, params) {
 export function policy(root, ctx) {
   const body = h("div");
   root.append(head("Policy", "Which action applies to each type of PII at each point in the agent's lifecycle."), body);
-  mount(body, async () => {
-    const p = await api("/api/policy");
+  const render = () => mount(body, async () => {
+    const [p, hist] = await Promise.all([api("/api/policy"), api("/api/policy/history")]);
     const isAdmin = ctx.me.role === "admin";
     const editor = h("textarea", { rows: 26, spellcheck: "false", readonly: !isAdmin }, );
     editor.value = p.yaml;
+    const comment = h("input", { placeholder: "What changed and why (saved with the version)", maxlength: 500 });
     const status = h("div");
     const matrixHolder = h("div", null, matrix(p.matrix, p.hooks));
     const validate = async () => {
@@ -458,28 +459,72 @@ export function policy(root, ctx) {
       if (r.valid) put(matrixHolder, matrix(r.matrix, r.hooks));
       return r.valid;
     };
+    const activated = (r, message) => {
+      // Keep the Sanitize page's Hook and Policy dropdowns in step without a reload.
+      ctx.me.hooks = r.hooks;
+      ctx.me.policy_ids = r.policy_ids;
+      toast(message);
+      render();  // show the new version and history
+    };
+    const conflict = (e) => e instanceof ApiError && e.status === 409
+      ? toast("Someone saved the policy since you opened it. Reload the page, re-apply your change and save again.", "error")
+      : toast(e.message, "error");
     const save = async () => {
       if (!(await validate())) return;
-      const ok = await modal("Save policy", h("p", null, `This replaces ${p.path} and applies to all new requests immediately.`),
+      const what = p.versioned ? `This saves version ${(p.version || 0) + 1}` : `This replaces ${p.path}`;
+      const ok = await modal("Save policy", h("p", null, `${what} and applies it to all new requests immediately.`),
         [{ label: "Cancel", value: false }, { label: "Save", value: true, class: "primary" }]);
       if (!ok) return;
       try {
-        const r = await api("/api/policy", { method: "PUT", body: { yaml: editor.value } });
-        // Keep the Sanitize page's Hook and Policy dropdowns in step without a reload.
-        ctx.me.hooks = r.hooks;
-        ctx.me.policy_ids = r.policy_ids;
-        toast("Policy saved and active.");
-      }
-      catch (e) { toast(e.message, "error"); }
+        const r = await api("/api/policy", { method: "PUT",
+          body: { yaml: editor.value, comment: comment.value || null, base_version: p.versioned ? p.version : null } });
+        activated(r, r.version ? `Saved as version ${r.version} and active.` : "Policy saved and active.");
+      } catch (e) { conflict(e); }
     };
+    const view = async (v) => {
+      try {
+        const r = await api(`/api/policy/versions/${v.version}`);
+        await modal(`Policy version ${v.version}`, h("pre", { class: "output mono" }, r.yaml), [{ label: "Close", value: null }]);
+      } catch (e) { toast(e.message, "error"); }
+    };
+    const restore = async (v) => {
+      const ok = await modal(`Restore version ${v.version}`,
+        h("p", null, `This saves a copy of version ${v.version} as version ${p.version + 1} and applies it immediately. The history keeps every version.`),
+        [{ label: "Cancel", value: false }, { label: "Restore", value: true, class: "primary" }]);
+      if (!ok) return;
+      try {
+        const r = await api("/api/policy/rollback", { method: "POST", body: { version: v.version, base_version: p.version } });
+        activated(r, `Version ${v.version} restored as version ${r.version}.`);
+      } catch (e) { conflict(e); }
+    };
+    const kindLabel = (v) => v.kind === "rollback" ? `restore of v${v.source_version}` : v.kind;
+    const history = p.versioned
+      ? card([h("h2", null, "History"), h("span", { class: "muted small" }, "every saved version, newest first")],
+          table([
+            { label: "Version", render: (v) => h("span", null, `v${v.version}`, v.version === p.version ? h("span", { class: "badge accent" }, " active") : null) },
+            { label: "Saved", render: (v) => h("span", { title: fullTime(v.created_at) }, when(v.created_at)) },
+            { label: "By", render: (v) => v.author || "—" },
+            { label: "Kind", render: kindLabel },
+            { label: "Comment", render: (v) => v.comment || "" },
+            { label: "", render: (v) => h("div", { class: "row" },
+                h("button", { class: "btn sm", onclick: () => view(v) }, "View"),
+                isAdmin && v.version !== p.version ? h("button", { class: "btn sm", onclick: () => restore(v) }, "Restore") : null) },
+          ], hist.versions, { empty: "No saved versions yet: the built-in policy applies until you save one." }))
+      : null;
+    const title = p.versioned
+      ? (p.version ? `version ${p.version}` : "built-in (not saved yet)")
+      : p.path;
     return h("div", { class: "stack" },
       card([h("h2", null, "Action matrix"), h("span", { class: "muted small" }, "rows: entity types · columns: hooks")], matrixHolder),
-      card([h("h2", null, "Policy file"), h("span", { class: "muted small mono" }, p.path)],
+      card([h("h2", null, "Policy"), h("span", { class: "muted small mono" }, title)],
         h("div", { class: "stack" }, editor, status,
+          isAdmin && p.versioned ? field("Comment", comment) : null,
           h("div", { class: "row" },
             h("button", { class: "btn", onclick: () => validate().catch((e) => toast(e.message, "error")) }, "Validate"),
-            isAdmin ? h("button", { class: "btn primary", onclick: save }, "Save & apply") : h("span", { class: "muted small" }, "Read-only: an admin key is needed to edit.")))));
+            isAdmin ? h("button", { class: "btn primary", onclick: save }, "Save & apply") : h("span", { class: "muted small" }, "Read-only: an admin key is needed to edit.")))),
+      history);
   });
+  render();
 }
 
 function matrix(m, hooks) {

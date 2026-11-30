@@ -91,7 +91,6 @@ def test_commands_run(state_dir, cmd):
 
 
 def test_cli_uses_policy_saved_from_dashboard(state_dir, tmp_path, monkeypatch):
-    from piisafe.policy import STORED_POLICY_KEY
     from piisafe.storage import open_store
 
     monkeypatch.chdir(tmp_path)  # no ./piisafe.yaml here
@@ -102,8 +101,8 @@ def test_cli_uses_policy_saved_from_dashboard(state_dir, tmp_path, monkeypatch):
     assert out.read_text() == "MAIL_001 accessed HOST_001\n"  # built-in default
 
     store = open_store(None, state_dir)  # what the dashboard's policy editor writes
-    store.set_meta(STORED_POLICY_KEY, "policies:\n  - name: strict\n    hook_type: '*'\n"
-                                      "    rules:\n      - entity_type: '*'\n        action: redact\n")
+    store.save_policy("policies:\n  - name: strict\n    hook_type: '*'\n"
+                      "    rules:\n      - entity_type: '*'\n        action: redact\n", author="dashboard")
     store.close()
     assert run("sanitize", str(src), "-o", str(out), "-s", "P1", "-q", "--ner", "off") == 0
     assert out.read_text() == "[EMAIL_ADDRESS] accessed [IP_ADDRESS]\n"

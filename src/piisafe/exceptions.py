@@ -38,5 +38,17 @@ class AliasNotFoundError(PIISafeError):
     """The alias is not known in this session."""
 
 
+class PolicyConflictError(PIISafeError):
+    """The stored policy changed since the version this save was based on."""
+
+    def __init__(self, current_version: int, base_version: int | None) -> None:
+        self.current_version = current_version
+        self.base_version = base_version
+        super().__init__(
+            f"policy changed since you loaded it (you edited v{base_version}, current is v{current_version}); "
+            "reload, re-apply your change and save again"
+        )
+
+
 class TenantError(PIISafeError):
     """The tenant id is invalid, unknown or disabled."""

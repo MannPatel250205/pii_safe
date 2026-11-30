@@ -38,7 +38,7 @@ Status as of **2026-11-19**, version **0.1.0**.
 - An allowlist (values and patterns), alias prefix overrides and per-type on/off switches.
 - Validation from the CLI (`piisafe policy validate`) or from the dashboard editor. Unknown keys are rejected with a "did you mean" hint, so a typo such as `hook_types` can't silently fall back to a default.
 - Custom hook names (e.g. `on_ticket`) work in the SDK, API, CLI and dashboard.
-- One active policy for every interface: the CLI uses `-p FILE`, then `./piisafe.yaml`, then the policy saved from the dashboard, then the built-in default.
+- One active policy for every interface: the CLI uses `-p FILE`, then `./piisafe.yaml`, then the tenant's versioned policy in the database, then the built-in default.
 
 ### Security
 
@@ -159,7 +159,7 @@ The 3 wrong merges are real-name pairs one letter apart (Frances/Francis, Marina
 - **Multi-tenancy: done on 2026-11-30.** Tenant → policies → sessions in one shared database, with `tenant_id` in every key and the filter enforced inside the store (`store.scoped(tenant)`). On the API the tenant comes from the API key. Each tenant has its own derived key, dashboard policy, API keys and usage. Tenants are managed from the CLI (`piisafe tenants`). Existing databases migrate into a `default` tenant with unchanged keys; tested on a real v3 database. **Not yet tested on PostgreSQL** (CI is blocked); PostgreSQL row-level security is a planned second guard.
 - Quotas and rate limits per tenant.
 - Per-tenant master keys, plus GCP KMS and Azure Key Vault providers.
-- Versioned policies stored in the database.
+- **Versioned policies: done on 2026-11-30.** Append-only `policy_versions` per tenant (author, time, comment, kind, source of a rollback). Saves carry the version they edited and are refused with 409 if someone saved since. Rollback adds a copy of the old version. API: `/api/policy/history`, `/api/policy/versions/{n}`, `/api/policy/rollback`; CLI: `piisafe policy history|push|get|rollback`; dashboard: history with View / Restore. Pre-versioning dashboard policies become v1 on upgrade.
 - A sidecar or HTTP-proxy deployment in front of the LLM provider, so customers need no code changes.
 
 ### Phase 4: dashboard

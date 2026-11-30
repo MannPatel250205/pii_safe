@@ -35,13 +35,14 @@ from piisafe.exceptions import (
     KeyMismatchError,
     PIISafeError,
     PolicyBlockError,
+    PolicyConflictError,
     PolicyError,
     SessionNotFoundError,
 )
 from piisafe.guard import PIISafeGuard
 from piisafe.io import FORMATS, BlockedAt, Processor, detect_format
 from piisafe.normalize import normalize_text
-from piisafe.policy import Policy, stored_policy_keys
+from piisafe.policy import Policy
 from piisafe.runs import record_run
 from piisafe.server.auth import ROLES, authenticate, create_api_key
 from piisafe.server.pool import GuardPool
@@ -89,6 +90,14 @@ class ReviewIn(BaseModel):
 
 class PolicyIn(BaseModel):
     yaml: str = Field(max_length=200_000)
+    comment: str | None = Field(None, max_length=500)
+    base_version: int | None = Field(None, ge=0)  # the version you edited; 409 if someone saved since
+
+
+class RollbackIn(BaseModel):
+    version: int = Field(ge=1)
+    comment: str | None = Field(None, max_length=500)
+    base_version: int | None = Field(None, ge=0)
 
 
 class KeyIn(BaseModel):
@@ -102,11 +111,14 @@ class KeyIn(BaseModel):
 class PolicyManager:
     """One tenant's active policy, shared by every replica.
 
-    'default' tenant: an explicit --policy file (edits are written back to it), else
-    the policy stored in the database (edited from the dashboard), else the built-in
-    default. Other tenants: their own stored policy, else the server's base policy
-    (the --policy file or the built-in default); their edits always go to the
-    database, never to the shared file. Replicas notice a saved policy within RELOAD_S.
+    'default' tenant: an explicit --policy file (edits are written back to it; git
+    is its history), else the versioned policy in the database, else the built-in
+    default. Other tenants: their own versioned policy, else the server's base
+    policy (the --policy file or the built-in default); their edits always go to
+    the database, never to the shared file.
+
+    Database policies are append-only versions (policy_versions table): a save or
+    a rollback adds one. Replicas notice a new version within RELOAD_S seconds.
     """
 
     RELOAD_S = 5.0
@@ -117,26 +129,34 @@ class PolicyManager:
     ) -> None:
         self._open_db = open_db
         self.tenant = tenant
-        self.META_YAML, self.META_VERSION = stored_policy_keys(tenant)
         self.base_file = explicit
         self.file = explicit if tenant == DEFAULT_TENANT else None
         self._lock = threading.Lock()
-        self._version: str | None = None
+        self._version = 0
         self._checked = 0.0
         self.on_change: Callable[[], None] = lambda: None
         if tenant == DEFAULT_TENANT and self.file is None and legacy_file is not None and legacy_file.exists():
-            # v0.1 saved dashboard edits to <state>/policy.yaml: import once.
+            # v0.1 saved dashboard edits to <state>/policy.yaml: import once, as a version.
             with self._open_db() as st:
-                if st.get_meta(self.META_YAML) is None:
+                if st.policy_version() == 0:
                     text = legacy_file.read_text("utf-8")
                     self.validate(text)
-                    st.set_meta(self.META_YAML, text)
-                    st.set_meta(self.META_VERSION, str(time.time()))
+                    st.save_policy(text, author="upgrade", comment=f"imported from {legacy_file.name}",
+                                   kind="import")
         self._policy = self._load()
 
     @property
+    def versioned(self) -> bool:
+        return self.file is None
+
+    @property
+    def version(self) -> int | None:
+        """Current database version (0 = none saved yet), or None when a file is the source."""
+        return self._version if self.versioned else None
+
+    @property
     def location(self) -> str:
-        return str(self.file) if self.file else f"database (meta: {self.META_YAML})"
+        return str(self.file) if self.file else "database (versioned)"
 
     def _base(self) -> Policy:
         return Policy.load(self.base_file) if self.base_file else Policy.default()
@@ -145,14 +165,14 @@ class PolicyManager:
         if self.file is not None:
             return Policy.load(self.file)
         with self._open_db() as st:
-            self._version = st.get_meta(self.META_VERSION)
+            self._version = st.policy_version()
             return Policy.from_store(st) or self._base()
 
     def get(self) -> Policy:
         if self.file is None and time.monotonic() - self._checked > self.RELOAD_S:
             self._checked = time.monotonic()
             with self._open_db() as st:
-                version = st.get_meta(self.META_VERSION)
+                version = st.policy_version()
             if version != self._version:
                 with self._lock:
                     self._policy = self._load()
@@ -163,9 +183,9 @@ class PolicyManager:
         if self.file is not None:
             return self.file.read_text("utf-8")
         with self._open_db() as st:
-            text = st.get_meta(self.META_YAML)
-        if text:
-            return text
+            row = st.current_policy()
+        if row:
+            return str(row["yaml"])
         if self.base_file is not None:
             return self.base_file.read_text("utf-8")
         return resources.files("piisafe").joinpath("policies/default.yaml").read_text("utf-8")
@@ -178,8 +198,13 @@ class PolicyManager:
             raise PolicyError(f"invalid YAML: {exc}") from exc
         return Policy.from_dict(data, source="<editor>")
 
-    def save(self, text: str) -> Policy:
+    def save(
+        self, text: str, *, author: str | None = None, comment: str | None = None, base_version: int | None = None,
+        kind: str = "save", source_version: int | None = None,
+    ) -> tuple[Policy, int | None]:
+        """Validate and activate *text*. Returns (policy, new version or None for a file)."""
         pol = self.validate(text)
+        version: int | None = None
         with self._lock:
             if self.file is not None:
                 fd, tmp = tempfile.mkstemp(dir=self.file.parent, prefix=".policy.", suffix=".yaml")
@@ -188,10 +213,34 @@ class PolicyManager:
                 os.replace(tmp, self.file)
             else:
                 with self._open_db() as st:
-                    st.set_meta(self.META_YAML, text)
-                    st.set_meta(self.META_VERSION, str(time.time()))
+                    version = st.save_policy(text, author=author, comment=comment, base_version=base_version,
+                                             kind=kind, source_version=source_version)
             self._policy = self._load()
-        return pol
+        return pol, version
+
+    def _require_versioned(self) -> None:
+        if not self.versioned:
+            raise PolicyError(f"the policy is managed by the file {self.file}; its history is in version control")
+
+    def history(self, limit: int = 100) -> list[dict[str, Any]]:
+        if not self.versioned:
+            return []
+        with self._open_db() as st:
+            return st.policy_history(limit)
+
+    def get_version(self, version: int) -> dict[str, Any] | None:
+        self._require_versioned()
+        with self._open_db() as st:
+            return st.get_policy_version(version)
+
+    def rollback(self, version: int, *, author: str | None, comment: str | None = None,
+                 base_version: int | None = None) -> tuple[Policy, int | None] | None:
+        """Re-activate an old version by saving its text as a new version. None if it doesn't exist."""
+        row = self.get_version(version)
+        if row is None:
+            return None
+        return self.save(str(row["yaml"]), author=author, comment=comment or f"rollback to v{version}",
+                         base_version=base_version, kind="rollback", source_version=version)
 
 
 # ======================================================================= helpers
@@ -346,6 +395,8 @@ def create_app(
         status = 404 if isinstance(exc, (SessionNotFoundError, AliasNotFoundError)) else 400
         if isinstance(exc, KeyMismatchError):
             status = 403
+        if isinstance(exc, PolicyConflictError):
+            return JSONResponse({"detail": str(exc), "current_version": exc.current_version}, status_code=409)
         return JSONResponse({"detail": str(exc)}, status_code=status)
 
     # ------------------------------------------------------------------ info
@@ -586,7 +637,8 @@ def create_app(
     def get_policy(user: User) -> dict[str, Any]:
         pm = policies_for(user["tenant_id"])
         pol = pm.get()
-        return {"yaml": pm.text(), "path": pm.location, "source": pol.source,
+        return {"yaml": pm.text(), "path": pm.location, "source": pol.source, "version": pm.version,
+                "versioned": pm.versioned,
                 "policy_ids": pol.policy_names(), "hooks": pol.hook_names(), "matrix": pol.matrix()}
 
     @app.post("/api/policy/validate")
@@ -597,17 +649,48 @@ def create_app(
             return {"valid": False, "error": str(exc)}
         return {"valid": True, "policy_ids": pol.policy_names(), "hooks": pol.hook_names(), "matrix": pol.matrix()}
 
+    def _activated(pm: PolicyManager, pol: Policy, version: int | None, user: dict[str, Any],
+                   event: dict[str, Any]) -> dict[str, Any]:
+        pool.invalidate()
+        with db(user["tenant_id"]) as s:
+            s.log_event("", "policy_update", {"by": user["name"], "where": pm.location, "version": version, **event})
+        return {"saved": True, "version": version, "policy_ids": pol.policy_names(), "hooks": pol.hook_names()}
+
     @app.put("/api/policy")
     def put_policy(body: PolicyIn, user: Admin) -> dict[str, Any]:
         pm = policies_for(user["tenant_id"])
         try:
-            pol = pm.save(body.yaml)
+            pol, version = pm.save(body.yaml, author=user["name"], comment=body.comment,
+                                   base_version=body.base_version)
         except PolicyError as exc:
             raise HTTPException(422, str(exc)) from exc
-        pool.invalidate()
-        with db(user["tenant_id"]) as s:
-            s.log_event("", "policy_update", {"by": user["name"], "where": pm.location})
-        return {"saved": True, "policy_ids": pol.policy_names(), "hooks": pol.hook_names()}
+        return _activated(pm, pol, version, user, {})
+
+    @app.get("/api/policy/history")
+    def policy_history(user: User, limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
+        pm = policies_for(user["tenant_id"])
+        return {"versioned": pm.versioned, "current": pm.version, "path": pm.location,
+                "versions": pm.history(limit)}
+
+    @app.get("/api/policy/versions/{version}")
+    def policy_version(version: int, user: User) -> dict[str, Any]:
+        row = policies_for(user["tenant_id"]).get_version(version)
+        if row is None:
+            raise HTTPException(404, f"policy version {version} not found")
+        row.pop("tenant_id", None)
+        return row
+
+    @app.post("/api/policy/rollback")
+    def policy_rollback(body: RollbackIn, user: Admin) -> dict[str, Any]:
+        pm = policies_for(user["tenant_id"])
+        try:
+            res = pm.rollback(body.version, author=user["name"], comment=body.comment, base_version=body.base_version)
+        except PolicyError as exc:  # file-managed, or the old version is no longer valid
+            raise HTTPException(422, str(exc)) from exc
+        if res is None:
+            raise HTTPException(404, f"policy version {body.version} not found")
+        pol, version = res
+        return _activated(pm, pol, version, user, {"rollback_to": body.version})
 
     # ------------------------------------------------------------- api keys
 

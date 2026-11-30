@@ -483,7 +483,25 @@ Generate one with `piisafe init`. The default policy documents itself. Key secti
 
 Check a policy with `piisafe policy validate piisafe.yaml` and `piisafe policy show`. In the dashboard, the **Policy** page edits it live.
 
-The CLI picks its policy in this order: `-p FILE`, then `./piisafe.yaml`, then the policy saved from the dashboard (stored in the database), then the built-in default. `piisafe policy show` prints which one is in use.
+The CLI picks its policy in this order: `-p FILE`, then `./piisafe.yaml`, then the tenant's policy stored in the database, then the built-in default. `piisafe policy show` prints which one is in use.
+
+### Policy versions
+
+The policy stored in the database is **versioned and append-only**, per tenant. Every save from the dashboard or `piisafe policy push` adds a version with its author, time and an optional comment. Nothing is overwritten.
+
+```bash
+piisafe policy push piisafe.yaml -m "redact IBANs in exports"   # validate, store as a new version, activate
+piisafe policy history                                           # versions, who, when, why; the active one is marked
+piisafe policy get v3 > old.yaml                                 # print one version
+piisafe policy rollback 3 -m "v4 broke the SIEM export"          # re-activate v3 as a new version
+```
+
+- **Rollback adds a version** (a copy of the old one), so the history also shows that a rollback happened. The dashboard's Policy page lists every version with *View* and *Restore*.
+- **No silent overwrites.** The dashboard sends the version it loaded; if someone saved in between, the save is refused (HTTP 409) and you reload. On the CLI, `--base-version N` does the same.
+- **Invalid policies are never stored**, and an old version that no longer validates can't be restored.
+- Each save and rollback also writes a `policy_update` event with the version number.
+- When the server runs with `--policy FILE`, that file is the `default` tenant's policy and is not versioned in the database: its history is in your version control. Other tenants are still versioned.
+- Upgrading: a policy saved from the dashboard before versioning becomes version 1, with kind `import`.
 
 ---
 

@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
+import yaml
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeRemainingColumn
@@ -547,6 +548,8 @@ def cmd_policy(a: argparse.Namespace) -> int:
         if unknown:
             err.print(f"[yellow]note:[/] custom hook types {unknown} only apply when called explicitly")
         return EXIT_OK
+    if a.action in ("history", "push", "get", "rollback"):
+        return _policy_versions(a)
     pol = _load_policy(a, a.file)
     matrix = pol.matrix()
     colours = {"allow": "red", "pseudonymise": "green", "redact": "cyan", "mask": "blue", "block": "magenta"}
@@ -560,6 +563,66 @@ def cmd_policy(a: argparse.Namespace) -> int:
     out.print(t)
     err.print("[dim]pseudo = pseudonymise (stable alias such as USER_001)[/]")
     return EXIT_OK
+
+
+def _policy_versions(a: argparse.Namespace) -> int:
+    """The tenant's versioned policy in the database (what the dashboard edits)."""
+    store = _open_db(a, must_exist=a.action == "history" or a.action == "get")
+    if store is None:
+        err.print(f"[red]no PII-Safe database at {_where(a)}[/]")
+        return EXIT_ERROR
+    try:
+        if a.action == "history":
+            t = Table(title=f"policy history — tenant {_tenant(a)}", title_justify="left")
+            for c in ("version", "saved", "by", "kind", "comment"):
+                t.add_column(c)
+            current = store.policy_version()
+            for v in store.policy_history(a.limit):
+                kind = v["kind"] + (f" of v{v['source_version']}" if v["source_version"] else "")
+                mark = " [green]← active[/]" if v["version"] == current else ""
+                t.add_row(f"v{v['version']}{mark}", _fmt_ts(v["created_at"]), v["author"] or "-", kind,
+                          v["comment"] or "")
+            out.print(t)
+            if not current:
+                err.print("[dim]no saved policy: the built-in or file policy applies[/]")
+            return EXIT_OK
+        if a.action == "push":
+            if not a.file:
+                err.print("[red]usage: piisafe policy push FILE [-m COMMENT][/]")
+                return EXIT_USAGE
+            text = Path(a.file).read_text("utf-8")
+            Policy.load(a.file)  # validate before storing
+            version = store.save_policy(text, author="cli", comment=a.message, base_version=a.base_version)
+            store.log_event("", "policy_update", {"by": "cli", "where": "database", "version": version})
+            err.print(f"[green]saved[/] {a.file} as policy v{version} for tenant '{_tenant(a)}' (active now)")
+            return EXIT_OK
+        version = _version_arg(a.file)
+        if version is None:
+            err.print(f"[red]usage: piisafe policy {a.action} VERSION (e.g. 3 or v3)[/]")
+            return EXIT_USAGE
+        row = store.get_policy_version(version)
+        if row is None:
+            err.print(f"[red]policy v{version} not found for tenant '{_tenant(a)}'[/]")
+            return EXIT_ERROR
+        if a.action == "get":
+            sys.stdout.write(row["yaml"])
+            return EXIT_OK
+        Policy.from_dict(yaml.safe_load(row["yaml"]), source=f"<database v{version}>")  # still valid?
+        new = store.save_policy(row["yaml"], author="cli", comment=a.message or f"rollback to v{version}",
+                                base_version=a.base_version, kind="rollback", source_version=version)
+        store.log_event("", "policy_update", {"by": "cli", "where": "database", "version": new,
+                                              "rollback_to": version})
+        err.print(f"[green]rolled back[/]: v{new} = copy of v{version} (active now)")
+        return EXIT_OK
+    finally:
+        store.close()
+
+
+def _version_arg(value: str | None) -> int | None:
+    if not value:
+        return None
+    digits = value[1:] if value[:1] in ("v", "V") else value
+    return int(digits) if digits.isdigit() and int(digits) > 0 else None
 
 
 def cmd_bench(a: argparse.Namespace) -> int:
@@ -907,9 +970,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_audit)
 
-    s = sub.add_parser("policy", parents=[common], help="validate a policy or show its action matrix")
-    s.add_argument("action", choices=("validate", "show"))
-    s.add_argument("file", nargs="?")
+    s = sub.add_parser("policy", parents=[common],
+                       help="validate / show a policy; history, push, get and rollback of the stored policy")
+    s.add_argument("action", choices=("validate", "show", "history", "push", "get", "rollback"))
+    s.add_argument("file", nargs="?", help="validate/show/push: policy file · get/rollback: version (3 or v3)")
+    s.add_argument("-m", "--message", help="push/rollback: comment recorded with the new version")
+    s.add_argument("--base-version", type=int,
+                   help="push/rollback: fail if the stored policy is no longer this version")
+    s.add_argument("--limit", type=int, default=50, help="history: number of versions (default 50)")
     s.set_defaults(func=cmd_policy)
 
     s = sub.add_parser("bench", help="latency & detection benchmark on synthetic logs")

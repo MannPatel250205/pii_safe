@@ -267,7 +267,8 @@ master key   (~/.piisafe/master.key, 0600, or $PIISAFE_MASTER_KEY)
 | `fingerprints` | (type, fingerprint) → alias; one row per variant |
 | `counters` | per-prefix alias counters |
 | `audit` | one row per finding: hook, policy, source:line, type, value hash, alias, action, decision, scores, candidate, tier, detector |
-| `events` | restore / reidentify / merge / key export / delete |
+| `events` | restore / reidentify / merge / key export / delete / policy updates |
+| `policy_versions` | per tenant: version, YAML, author, time, comment, kind (save / rollback / import), source version. Append-only |
 
 SQLite runs in WAL mode. Audit rows are buffered and written in batches of 1,000.
 
@@ -453,7 +454,7 @@ Still to do for a hosted, multi-customer product:
 - Quotas and rate limits per tenant.
 - PostgreSQL row-level security as a second guard on tenant isolation.
 - Per-tenant master keys, and GCP KMS / Azure Key Vault providers.
-- Versioned policies stored in the database (`Policy.from_dict` already validates them).
+- ~~Versioned policies stored in the database~~: done on 2026-11-30 (`policy_versions`, schema v5; see README "Policy versions").
 - Deployment options:
   - in-process SDK (lowest latency);
   - a sidecar or HTTP proxy in front of the LLM provider (no code changes for customers).

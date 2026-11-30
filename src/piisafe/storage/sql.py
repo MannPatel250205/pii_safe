@@ -30,9 +30,9 @@ from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
-from piisafe.exceptions import TenantError
+from piisafe.exceptions import PolicyConflictError, TenantError
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_TENANT = "default"
 TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
@@ -177,6 +177,18 @@ CREATE TABLE IF NOT EXISTS events (
     detail      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_t_session ON events(tenant_id, session_id);
+
+CREATE TABLE IF NOT EXISTS policy_versions (
+    tenant_id       TEXT NOT NULL REFERENCES tenants(tenant_id),
+    version         INTEGER NOT NULL,
+    yaml            TEXT NOT NULL,
+    created_at      {real} NOT NULL,
+    author          TEXT,
+    comment         TEXT,
+    kind            TEXT NOT NULL,
+    source_version  INTEGER,
+    PRIMARY KEY (tenant_id, version)
+);
 """
 
 # Upgrades for databases created by older versions: {target_version: [statements]}.
@@ -308,11 +320,27 @@ class SQLStore:
                 self._exec(f"DROP TABLE {t}_v3")
             for t in SERIAL_TABLES if rebuild else ():
                 self._reset_serial(t)
+            if current and current < 5:
+                self._import_meta_policies()
             self._exec(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (str(SCHEMA_VERSION),),
             )
+
+    def _import_meta_policies(self) -> None:
+        """v5: dashboard policies kept in `meta` (one per tenant) become version 1 of their history."""
+        rows = self._rows("SELECT key, value FROM meta WHERE key = 'policy.yaml' OR key LIKE 'tenant:%:policy.yaml'")
+        for r in rows:
+            tenant = DEFAULT_TENANT if r["key"] == "policy.yaml" else r["key"].split(":")[1]
+            if self.get_tenant(tenant) is not None:
+                self._exec(
+                    "INSERT INTO policy_versions(tenant_id, version, yaml, created_at, author, comment, kind) "
+                    "VALUES (?, 1, ?, ?, 'upgrade', 'imported from the pre-versioning policy', 'import')",
+                    (tenant, r["value"], time.time()),
+                )
+        self._exec("DELETE FROM meta WHERE key IN ('policy.yaml', 'policy.version') "
+                   "OR key LIKE 'tenant:%:policy.yaml' OR key LIKE 'tenant:%:policy.version'")
 
     # ------------------------------------------------------------ tenants
 
@@ -364,6 +392,53 @@ class SQLStore:
             raise TenantError(f"tenant '{self.tenant_id}' does not exist (create it: piisafe tenants create)")
         if row["disabled"]:
             raise TenantError(f"tenant '{self.tenant_id}' is disabled")
+
+    # ------------------------------------------------------------ policy versions
+
+    integrity_errors: tuple[type[Exception], ...] = ()  # the dialect's duplicate-key error(s)
+
+    def policy_version(self) -> int:
+        """Number of this tenant's current policy version (0 = none saved)."""
+        return int(self._scalar("SELECT MAX(version) AS v FROM policy_versions WHERE tenant_id = ?",
+                                (self.tenant_id,)) or 0)
+
+    def current_policy(self) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM policy_versions WHERE tenant_id = ? ORDER BY version DESC LIMIT 1",
+                         (self.tenant_id,))
+
+    def get_policy_version(self, version: int) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM policy_versions WHERE tenant_id = ? AND version = ?",
+                         (self.tenant_id, version))
+
+    def policy_history(self, limit: int = 100) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT version, created_at, author, comment, kind, source_version, LENGTH(yaml) AS size "
+            "FROM policy_versions WHERE tenant_id = ? ORDER BY version DESC LIMIT ?",
+            (self.tenant_id, limit),
+        )
+
+    def save_policy(
+        self, yaml_text: str, *, author: str | None, comment: str | None = None, base_version: int | None = None,
+        kind: str = "save", source_version: int | None = None,
+    ) -> int:
+        """Append a new version and return its number. Never overwrites history.
+
+        base_version: the version the caller edited. If another save happened since,
+        PolicyConflictError is raised instead of silently overwriting that change.
+        """
+        try:
+            with self._tx():
+                current = self.policy_version()
+                if base_version is not None and base_version != current:
+                    raise PolicyConflictError(current, base_version)
+                self._exec(
+                    "INSERT INTO policy_versions(tenant_id, version, yaml, created_at, author, comment, kind, "
+                    "source_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (self.tenant_id, current + 1, yaml_text, time.time(), author, comment, kind, source_version),
+                )
+        except self.integrity_errors as exc:  # two saves raced for the same number
+            raise PolicyConflictError(self.policy_version(), base_version) from exc
+        return current + 1
 
     # ------------------------------------------------------------ meta (global)
 

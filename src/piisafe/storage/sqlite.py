@@ -23,6 +23,7 @@ _MEMORY_MUTEX = threading.Lock()
 
 class SQLiteStore(SQLStore):
     dialect = "sqlite"
+    integrity_errors = (sqlite3.IntegrityError,)
     day_expr = "date(ts, 'unixepoch', 'localtime')"
 
     def __init__(self, path: str | Path = ":memory:") -> None:

@@ -34,6 +34,7 @@ def _translate(sql: str) -> str:
 
 class PostgresStore(SQLStore):
     dialect = "postgres"
+    integrity_errors = (psycopg.IntegrityError,)
     day_expr = "to_char(to_timestamp(ts), 'YYYY-MM-DD')"
 
     def __init__(self, url: str) -> None:

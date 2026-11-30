@@ -28,15 +28,7 @@ from piisafe.resolution.resolver import ResolutionConfig
 
 KNOWN_HOOKS = ("on_prompt", "on_context", "on_tool_call", "on_tool_result", "on_memory", "on_outbound", "export")
 # Meta-table keys for the policy edited in the dashboard (shared by server and CLI).
-STORED_POLICY_KEY = "policy.yaml"
-STORED_POLICY_VERSION_KEY = "policy.version"
 
-
-def stored_policy_keys(tenant_id: str = "default") -> tuple[str, str]:
-    """Meta keys (yaml, version) of a tenant's dashboard-edited policy. 'default' keeps the v0.1 keys."""
-    if tenant_id == "default":
-        return STORED_POLICY_KEY, STORED_POLICY_VERSION_KEY
-    return f"tenant:{tenant_id}:{STORED_POLICY_KEY}", f"tenant:{tenant_id}:{STORED_POLICY_VERSION_KEY}"
 # Every key a policy may use, per section. Anything else is almost always a typo
 # ('hook_types', 'entity_types') that would otherwise be silently ignored.
 # 'description' is allowed for comments that survive YAML round-trips.
@@ -155,15 +147,16 @@ class Policy:
 
     @classmethod
     def from_store(cls, store: Any) -> Policy | None:
-        """The policy saved from the dashboard (kept in the DB meta table), or None if none was saved."""
-        text = store.get_meta(stored_policy_keys(getattr(store, "tenant_id", "default"))[0])
-        if not text:
+        """The store tenant's current saved policy (dashboard / `piisafe policy push`), or None."""
+        row = store.current_policy() if hasattr(store, "current_policy") else None
+        if row is None:
             return None
+        source = f"<database v{row['version']}>"
         try:
-            data = yaml.safe_load(text)
+            data = yaml.safe_load(row["yaml"])
         except yaml.YAMLError as exc:
-            raise PolicyError(f"<database>: invalid YAML: {exc}") from exc
-        return cls.from_dict(data, source="<database>")
+            raise PolicyError(f"{source}: invalid YAML: {exc}") from exc
+        return cls.from_dict(data, source=source)
 
     @classmethod
     def from_dict(cls, data: Any, source: str = "<dict>") -> Policy:
