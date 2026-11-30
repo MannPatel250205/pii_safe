@@ -130,6 +130,43 @@ def test_langgraph_node_replaces_messages_in_state(guard):
 
 
 @needs_langgraph
+def test_guarded_tool_in_toolnode(state_dir):
+    """The model sees aliases; the tool gets the real email it is allowed; the reply is re-aliased."""
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from piisafe import Policy
+
+    pol = Policy.default()
+    pol.tools = Policy.from_dict({"tools": {"lookup_user": {"restore": ["EMAIL_ADDRESS"]}}}).tools
+    g = PIISafeGuard(pol, session_id="lc-tools", ephemeral=True, ner="off")
+    g.on_prompt(LINE)
+    seen = {}
+
+    @tool
+    def lookup_user(email: str, host: str) -> dict:
+        """Look up a user by email."""
+        seen.update(email=email, host=host)
+        return {"owner": email, "manager": "priya.shah@corp.com"}
+
+    wrapped = g.as_tool(lookup_user)
+    assert wrapped.name == "lookup_user" and set(wrapped.args) == {"email", "host"}
+    call = {"name": "lookup_user", "args": {"email": "MAIL_001", "host": "HOST_001"}, "id": "c1", "type": "tool_call"}
+    graph = StateGraph(MessagesState)
+    graph.add_node("tools", ToolNode([wrapped]))
+    graph.add_edge(START, "tools")
+    out = graph.compile().invoke({"messages": [AIMessage(content="", tool_calls=[call])]})
+    assert seen == {"email": "raj.mehta@corp.com", "host": "HOST_001"}
+    reply = out["messages"][-1].content
+    assert "MAIL_001" in reply and "MAIL_002" in reply and "@" not in reply
+    again = asyncio.run(wrapped.ainvoke({"email": "MAIL_001", "host": "x"}))
+    assert again == {"owner": "MAIL_001", "manager": "MAIL_002"}
+    g.close()
+
+
+@needs_langgraph
 def test_langgraph_node_custom_keys(guard):
     from piisafe.integrations.langgraph import sanitize_node
 

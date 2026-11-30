@@ -145,8 +145,8 @@ The 3 wrong merges are real-name pairs one letter apart (Frances/Francis, Marina
 
 ### Phase 2: agent integrations
 
-- `on_tool_result` and `on_outbound` hooks.
-- **Automatic restore on tool calls,** controlled by a policy flag per tool, so tools get real values while the LLM only sees aliases.
+- `on_tool_result` and `on_outbound` hooks: done on 2026-11-30.
+- **Automatic restore on tool calls:** done on 2026-11-30. The policy's `tools:` section lists which entity types each tool (name or glob) may receive as real values; `guard.wrap_tool` / `guard.as_tool` (LangChain) apply it, and each restore is logged as a `tool_restore` event. This also fixed aliases being re-aliased when the LLM sends them back (`{"email": "MAIL_001"}` used to become `MAIL_002`).
 - OpenTelemetry spans.
 - An end-to-end demo stack (Docker compose with Ollama).
 

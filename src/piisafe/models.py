@@ -36,7 +36,9 @@ class HookType(str, enum.Enum):
     ON_PROMPT = "on_prompt"
     ON_CONTEXT = "on_context"
     ON_TOOL_CALL = "on_tool_call"
+    ON_TOOL_RESULT = "on_tool_result"
     ON_MEMORY = "on_memory"
+    ON_OUTBOUND = "on_outbound"
     EXPORT = "export"
 
 

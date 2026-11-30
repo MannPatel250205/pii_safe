@@ -88,11 +88,14 @@ Input, in session `INC-001`, where earlier lines already contained `raj.mehta@co
 |---|---|
 | `sanitize(text, hook)` | The core pipeline |
 | `sanitize_record(obj, hook)` | JSON-like data; field names act as type hints |
-| `on_prompt`, `on_context`, `on_tool_call`, `on_memory`, `on_export` | The hook entry points |
+| `on_prompt`, `on_context`, `on_tool_call`, `on_tool_result`, `on_memory`, `on_outbound`, `on_export` | The hook entry points |
+| `prepare_tool_call`, `call_tool`, `wrap_tool` | Tool calls: params sanitised, then aliases restored only for the types `tools:` allows that tool; result through `on_tool_result` |
 | `restore`, `reidentify`, `merge` | Re-identification and review |
 | `turn()` | Context manager: groups calls into one *turn* (one log line, one record, one RAG injection). Co-occurrence is measured per turn. |
 
-**Hooks (`hooks.py`)** are an observer registry: name → handler. Adding `on_tool_result` takes one `guard.hooks.register(...)` call, with no change to the pipeline.
+**Hooks (`hooks.py`)** are an observer registry: name → handler. `on_tool_result` and `on_outbound` were added this way, with no change to the pipeline.
+
+**Aliases are never re-aliased.** Text that already went through PII-Safe comes back: LLM answers, and tool parameters the LLM filled in with aliases. Any detected span that overlaps an alias registered in the session is dropped, including spans forced by a field hint (`{"email": "MAIL_001"}`). Alias-shaped text that isn't registered (`MAIL_009`) is still scanned.
 
 ### 3.2 Normalisation: `normalize.py`
 
@@ -425,9 +428,9 @@ Accuracy is the product. A privacy tool that leaks, or that destroys the logs, w
 - `guard.as_langgraph_node()`, which replaces messages in state by id;
 - `piisafe mcp`, an MCP server exposing `sanitize`, `scan` and `score_exposure`, plus `restore` only with `--allow-restore`.
 
+- `on_tool_result` and `on_outbound` hooks, and per-tool restore (`tools:` in the policy, `guard.wrap_tool`, `guard.as_tool` for LangChain): done on 2026-11-30.
+
 Still to do:
-- `on_tool_result` and `on_outbound` hooks.
-- Automatic `restore` on tool calls, so tools receive real values while the LLM only sees aliases. This needs a policy flag per tool.
 - OpenTelemetry spans from `telemetry.py`.
 - A Docker image and `docker-compose` with Ollama for end-to-end demos.
 

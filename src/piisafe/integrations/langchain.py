@@ -13,6 +13,9 @@
 * `PIISafeCallbackHandler` is a guard rail: LangChain callbacks cannot change
   inputs, so it *checks* every prompt sent to an LLM and raises
   `UnsanitisedPIIError` (or warns) if raw PII got past the sanitiser.
+* `guard_tool` wraps a LangChain tool: parameters go through `on_tool_call`,
+  aliases the policy's `tools:` section allows are restored for that tool only,
+  and the result goes through `on_tool_result` before the model sees it.
 * `restore_runnable` turns aliases in the model's answer back into real values.
   Only put it at the very end, in front of a user allowed to see them; every
   restore is written to the events log.
@@ -34,6 +37,7 @@ try:
     from langchain_core.messages import BaseMessage
     from langchain_core.prompt_values import ChatPromptValue, PromptValue, StringPromptValue
     from langchain_core.runnables import RunnableLambda
+    from langchain_core.tools import BaseTool, StructuredTool
 except ImportError as exc:  # pragma: no cover
     raise ImportError("The LangChain integration needs langchain-core: pip install 'piisafe[langchain]'") from exc
 
@@ -129,6 +133,38 @@ def sanitize_runnable(guard: PIISafeGuard, hook: str = "on_prompt") -> RunnableL
 def restore_runnable(guard: PIISafeGuard) -> RunnableLambda:
     """A Runnable that restores aliases in its input. Put it last, after the output parser."""
     return RunnableLambda(lambda value: restore_value(guard, value), name="piisafe_restore")
+
+
+# ====================================================================== tools
+
+
+def _tool_result(guard: PIISafeGuard, name: str, result: Any, policy_id: str | None) -> Any:
+    if isinstance(result, (BaseMessage, Document, PromptValue)):
+        return sanitize_value(guard, result, "on_tool_result")
+    return guard.on_tool_result(name, result, policy_id)
+
+
+def guard_tool(guard: PIISafeGuard, tool: BaseTool, policy_id: str | None = None) -> BaseTool:
+    """Wrap a LangChain tool so the model only sees aliases while the tool gets the
+    real values the policy allows (`tools: {name: {restore: [...]}}`).
+
+        tools = [guard_tool(guard, t) for t in (lookup_user, block_ip)]
+        llm.bind_tools(tools); ToolNode(tools)
+    """
+    name = tool.name
+
+    def run(**params: Any) -> Any:
+        result = tool.invoke(guard.prepare_tool_call(name, params, policy_id))
+        return _tool_result(guard, name, result, policy_id)
+
+    async def arun(**params: Any) -> Any:
+        result = await tool.ainvoke(guard.prepare_tool_call(name, params, policy_id))
+        return _tool_result(guard, name, result, policy_id)
+
+    return StructuredTool.from_function(
+        func=run, coroutine=arun, name=name, description=tool.description,
+        args_schema=tool.args_schema, return_direct=tool.return_direct,
+    )
 
 
 # ================================================================== callback

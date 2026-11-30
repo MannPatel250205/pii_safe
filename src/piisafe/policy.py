@@ -11,6 +11,7 @@ Policies are validated on load and every problem is reported at once.
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import re
 from dataclasses import dataclass, field
 from importlib import resources
@@ -25,7 +26,7 @@ from piisafe.exceptions import PolicyError
 from piisafe.models import Action
 from piisafe.resolution.resolver import ResolutionConfig
 
-KNOWN_HOOKS = ("on_prompt", "on_context", "on_tool_call", "on_memory", "export")
+KNOWN_HOOKS = ("on_prompt", "on_context", "on_tool_call", "on_tool_result", "on_memory", "on_outbound", "export")
 # Meta-table keys for the policy edited in the dashboard (shared by server and CLI).
 STORED_POLICY_KEY = "policy.yaml"
 STORED_POLICY_VERSION_KEY = "policy.version"
@@ -34,7 +35,7 @@ STORED_POLICY_VERSION_KEY = "policy.version"
 # 'description' is allowed for comments that survive YAML round-trips.
 _KEYS = {
     "": {"version", "description", "default_action", "settings", "resolution", "aliases", "sensitivity",
-         "allowlist", "custom_patterns", "field_hints", "entities", "policies"},
+         "allowlist", "custom_patterns", "field_hints", "entities", "policies", "tools"},
     "settings": {"phone_regions", "ner", "spacy_model", "gliner_model", "min_ner_score", "ner_types",
                  "decode_encoded",
                  "redaction_format", "mask_char"},
@@ -43,6 +44,7 @@ _KEYS = {
     "custom_patterns": {"name", "entity_type", "regex", "score", "group", "alias", "description"},
     "policies": {"name", "description", "hook_type", "rules", "default_action"},
     "rules": {"entity_type", "action"},
+    "tools": {"restore", "description"},
 }
 
 
@@ -81,6 +83,18 @@ class NamedPolicy:
         return "*" in self.hook_types or hook_type in self.hook_types
 
 
+@dataclass(frozen=True, slots=True)
+class ToolPolicy:
+    """Per-tool settings. ``restore`` is the set of entity types whose aliases are
+    replaced by real values in the tool's parameters ("*" = all); empty = none."""
+
+    name: str
+    restore: frozenset[str] = frozenset()
+
+    def restores(self, entity_type: str) -> bool:
+        return "*" in self.restore or entity_type in self.restore
+
+
 @dataclass(slots=True)
 class Settings:
     phone_regions: list[str] = field(default_factory=lambda: ["US"])
@@ -108,6 +122,7 @@ class Policy:
     custom_patterns: tuple[CustomPattern, ...] = ()
     field_hints: dict[str, str] = field(default_factory=dict)
     disabled_entities: frozenset[str] = frozenset()
+    tools: dict[str, ToolPolicy] = field(default_factory=dict)
     source: str = "<builtin>"
     _cache: dict[tuple[str, str, str | None], tuple[Action, str | None]] = field(
         default_factory=dict, repr=False
@@ -294,6 +309,30 @@ class Policy:
                 NamedPolicy(name, hooks, rules, action(dflt, where) if dflt is not None else None)
             )
 
+        # per-tool settings (keys are tool names or globs such as 'crm_*')
+        tools = data.get("tools") or {}
+        if not isinstance(tools, dict):
+            errors.append("tools: must be a mapping of tool name -> settings")
+            tools = {}
+        for tname, tcfg in tools.items():
+            where = f"tools.{tname}"
+            tcfg = tcfg or {}
+            if not isinstance(tcfg, dict):
+                errors.append(f"{where}: must be a mapping (e.g. {{restore: [EMAIL_ADDRESS]}})")
+                continue
+            _unknown_keys(tcfg, "tools", where, errors)
+            raw = tcfg.get("restore", False)
+            if raw is True:
+                restore = frozenset({"*"})
+            elif raw is False or raw is None:
+                restore = frozenset()
+            elif isinstance(raw, (list, str)):
+                restore = type_set(raw, f"{where}.restore")
+            else:
+                errors.append(f"{where}.restore: must be true, false or a list of entity types")
+                continue
+            pol.tools[str(tname)] = ToolPolicy(str(tname), restore)
+
         if errors:
             raise PolicyError(f"{source}: invalid policy:\n  - " + "\n  - ".join(errors))
         return pol
@@ -340,6 +379,15 @@ class Policy:
             result = (self.default_action, None)
         self._cache[key] = result
         return result
+
+    def tool(self, tool_name: str) -> ToolPolicy:
+        """Settings for *tool_name*: an exact entry wins, then the first matching glob."""
+        if tool_name in self.tools:
+            return self.tools[tool_name]
+        for pattern, tp in self.tools.items():
+            if fnmatch.fnmatchcase(tool_name, pattern):
+                return tp
+        return ToolPolicy(tool_name)
 
     def is_allowlisted(self, value: str, canonical: str) -> bool:
         if value.casefold() in self.allowlist_values or canonical.casefold() in self.allowlist_values:

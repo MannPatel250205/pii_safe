@@ -91,6 +91,18 @@ field_hints:
   address: STREET_ADDRESS
   street: STREET_ADDRESS
 
+# Tools that may receive real values. The LLM only ever sees aliases; when it
+# calls a tool wrapped with guard.wrap_tool(), aliases of the listed types are
+# swapped back to real values for that tool alone, and each swap is logged.
+# Keys are tool names or globs. Tools not listed get aliases (restore: false).
+tools: {}
+#  lookup_user:
+#    restore: [EMAIL_ADDRESS, USERNAME]
+#  "firewall_*":
+#    restore: [IP_ADDRESS]
+#  internal_crm:
+#    restore: true             # every type
+
 policies:
   - name: internal_analysis
     hook_type: on_prompt
@@ -118,6 +130,14 @@ policies:
       - entity_type: IP_ADDRESS
         action: redact
 
+  - name: tool_results          # what a tool returns, before the LLM reads it
+    hook_type: on_tool_result
+    rules:
+      - entity_type: [SECRET, CREDIT_CARD, US_SSN, IN_AADHAAR, IN_PAN, PASSPORT_NUMBER, UK_NINO, DRIVERS_LICENSE, IBAN_CODE, BANK_ACCOUNT]
+        action: redact
+      - entity_type: '*'
+        action: pseudonymise
+
   - name: memory_guard
     hook_type: on_memory
     rules:
@@ -125,6 +145,14 @@ policies:
         action: block
       - entity_type: [IBAN_CODE, BANK_ACCOUNT, DATE_OF_BIRTH, STREET_ADDRESS]
         action: redact
+
+  - name: outbound              # the LLM's own output, before it leaves the agent
+    hook_type: on_outbound
+    rules:
+      - entity_type: [SECRET, CREDIT_CARD, US_SSN, IN_AADHAAR, IN_PAN, PASSPORT_NUMBER, UK_NINO, DRIVERS_LICENSE, IBAN_CODE, BANK_ACCOUNT]
+        action: redact
+      - entity_type: '*'
+        action: pseudonymise
 
   - name: external_export
     hook_type: export

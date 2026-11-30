@@ -12,9 +12,12 @@ Every hook runs the same pipeline:
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import inspect
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -48,6 +51,25 @@ def _ner_for(policy: Policy, mode: str) -> NERDetector | None:
     if key not in _NER_CACHE:
         _NER_CACHE[key] = NERDetector(mode, model, set(enabled), st.min_ner_score, set(st.ner_types))
     return _NER_CACHE[key]
+
+
+def _plain(obj: Any) -> Any:
+    """Tool output as str / number / dict / list, so nothing passes through unscanned.
+
+    Dataclasses and pydantic models become dicts; any other object becomes its str().
+    """
+    if obj is None or isinstance(obj, (str, bool, int, float)):
+        return obj
+    if isinstance(obj, Mapping):
+        return {k: _plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_plain(v) for v in obj]
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _plain(dataclasses.asdict(obj))
+    dump = getattr(obj, "model_dump", None)
+    if callable(dump):
+        return _plain(dump())
+    return str(obj)
 
 
 class PIISafeGuard:
@@ -137,7 +159,9 @@ class PIISafeGuard:
         self.hooks.register("on_prompt", self._hook_text("on_prompt"))
         self.hooks.register("on_context", self._handle_context)
         self.hooks.register("on_tool_call", self._handle_tool_call)
+        self.hooks.register("on_tool_result", self._handle_tool_result)
         self.hooks.register("on_memory", self._handle_memory)
+        self.hooks.register("on_outbound", self._hook_text("on_outbound"))
         self.hooks.register("export", self._hook_text("export"))
 
     # =========================================================== public hooks
@@ -155,6 +179,17 @@ class PIISafeGuard:
     ) -> dict[str, Any]:
         """Tool parameters before the tool executes. Returns sanitised params."""
         return self.hooks.dispatch("on_tool_call", tool_name, params, policy_id=policy_id)
+
+    def on_tool_result(self, tool_name: str, result: Any, policy_id: str | None = None) -> Any:
+        """A tool's output before it goes back to the LLM. Same shape, sanitised."""
+        return self.hooks.dispatch("on_tool_result", tool_name, result, policy_id=policy_id)
+
+    def on_outbound(self, text: str, policy_id: str | None = None) -> SanitiseResult:
+        """LLM output before it leaves the agent (to a user, a channel or another agent).
+
+        Catches PII the model wrote itself; aliases already in the text are kept.
+        """
+        return self.hooks.dispatch("on_outbound", text, policy_id=policy_id)
 
     def on_memory(self, key: str, value: Any, policy_id: str | None = None) -> Any:
         """A value about to be written to agent memory. Returns the sanitised value."""
@@ -184,6 +219,12 @@ class PIISafeGuard:
 
         return sanitize_node(self, keys, hook)
 
+    def as_tool(self, tool: Any, policy_id: str | None = None) -> Any:
+        """Wrap a LangChain tool (piisafe.integrations.langchain.guard_tool)."""
+        from piisafe.integrations.langchain import guard_tool
+
+        return guard_tool(self, tool, policy_id)
+
     def _hook_text(self, hook: str):  # noqa: ANN202
         def handler(text: str, policy_id: str | None = None) -> SanitiseResult:
             return self.sanitize(text, hook, policy_id=policy_id)
@@ -200,9 +241,96 @@ class PIISafeGuard:
         out, _ = self.sanitize_record(dict(params), "on_tool_call", policy_id=policy_id, source=f"tool:{tool_name}")
         return out
 
+    def _handle_tool_result(self, tool_name: str, result: Any, policy_id: str | None = None) -> Any:
+        out, _ = self.sanitize_record(_plain(result), "on_tool_result", policy_id=policy_id, source=f"tool:{tool_name}")
+        return out
+
     def _handle_memory(self, key: str, value: Any, policy_id: str | None = None) -> Any:
         out, _ = self.sanitize_record({key: value}, "on_memory", policy_id=policy_id, source=f"memory:{key}")
         return out[key]
+
+    # ============================================================== tools
+
+    def prepare_tool_call(
+        self, tool_name: str, params: Mapping[str, Any], policy_id: str | None = None
+    ) -> dict[str, Any]:
+        """Parameters the LLM chose -> parameters the tool receives.
+
+        Raw PII is handled by the ``on_tool_call`` policy (so a SECRET can still
+        block the call). Then aliases are swapped for real values, but only for the
+        entity types the policy's ``tools:`` section lets this tool see. Each
+        restore is written to the events log with the tool name.
+        """
+        out = self.on_tool_call(tool_name, params, policy_id=policy_id)
+        allowed = self.policy.tool(tool_name)
+        if not allowed.restore:
+            return out
+        counts: dict[str, int] = {}
+        with self.exclusive():
+            out = self._restore_obj(out, allowed.restores, counts)
+        if counts:
+            self.store.log_event(self.session_id, "tool_restore", {
+                "tool": tool_name, "aliases_restored": sum(counts.values()), "entity_types": sorted(counts),
+            })
+        return out
+
+    def call_tool(
+        self, tool_name: str, fn: Callable[..., Any], params: Mapping[str, Any], policy_id: str | None = None
+    ) -> Any:
+        """Run one tool call: prepare_tool_call -> fn(**params) -> on_tool_result.
+
+        No lock is held while the tool runs, so slow tools don't block the session.
+        """
+        result = fn(**self.prepare_tool_call(tool_name, params, policy_id))
+        return self.on_tool_result(tool_name, result, policy_id)
+
+    def wrap_tool(
+        self, fn: Callable[..., Any], name: str | None = None, policy_id: str | None = None
+    ) -> Callable[..., Any]:
+        """Wrap a plain (or async) tool function so the LLM only ever sees aliases.
+
+            @guard.wrap_tool
+            def lookup_user(email: str) -> dict: ...
+
+        Call it with keyword arguments, as agent frameworks do.
+        """
+        tool_name: str = name or str(getattr(fn, "__name__", "tool"))
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def awrapper(**params: Any) -> Any:
+                result = await fn(**self.prepare_tool_call(tool_name, params, policy_id))
+                return self.on_tool_result(tool_name, result, policy_id)
+
+            return awrapper
+
+        @functools.wraps(fn)
+        def wrapper(**params: Any) -> Any:
+            return self.call_tool(tool_name, fn, params, policy_id)
+
+        return wrapper
+
+    def _restore_obj(self, obj: Any, allow: Callable[[str], bool], counts: dict[str, int]) -> Any:
+        if isinstance(obj, str):
+            return self._restore_text(obj, allow, counts)
+        if isinstance(obj, Mapping):
+            return {k: self._restore_obj(v, allow, counts) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [self._restore_obj(v, allow, counts) for v in obj]
+        return obj
+
+    def _restore_text(self, text: str, allow: Callable[[str], bool], counts: dict[str, int]) -> str:
+        def sub(m: Any) -> str:
+            alias = m.group(1)
+            if alias not in self.registry.records:
+                return alias
+            rec = self.registry.get(alias)
+            if not allow(rec.entity_type):
+                return alias
+            counts[rec.entity_type] = counts.get(rec.entity_type, 0) + 1
+            return rec.surface
+
+        return E.ALIAS_RE.sub(sub, text)
 
     # ============================================================== pipeline
 
@@ -268,6 +396,7 @@ class PIISafeGuard:
             spans = self.cascade.detect(text)
             if field_hint:
                 spans = self._apply_field_hint(text, spans, field_hint)
+            spans = self._skip_aliases(text, spans)
 
             planned: list[tuple[Span, str, Action, str | None]] = []
             for s in spans:
@@ -348,6 +477,16 @@ class PIISafeGuard:
             return r.sanitised_text if r.findings else obj
         return obj
 
+    def _skip_aliases(self, text: str, spans: list[Span]) -> list[Span]:
+        """Drop spans touching an alias of this session, so text that already went
+        through PII-Safe (an LLM answer, tool parameters) keeps its aliases."""
+        if not spans or not self.registry.records:
+            return spans
+        taken = [m.span(1) for m in E.ALIAS_RE.finditer(text) if m.group(1) in self.registry.records]
+        if not taken:
+            return spans
+        return [s for s in spans if not any(s.start < e and b < s.end for b, e in taken)]
+
     def _apply_field_hint(self, text: str, spans: list[Span], hint: str) -> list[Span]:
         stripped = text.strip()
         if not stripped or hint in self.policy.disabled_entities:
@@ -425,19 +564,10 @@ class PIISafeGuard:
 
     def restore(self, text: str) -> str:
         """Replace aliases in *text* (e.g. an LLM answer) with the original values."""
-        count = 0
-
-        def sub(m: Any) -> str:
-            nonlocal count
-            alias = m.group(1)
-            if alias not in self.registry.records:
-                return alias
-            count += 1
-            return self.registry.get(alias).surface
-
+        counts: dict[str, int] = {}
         with self.exclusive():
-            out = E.ALIAS_RE.sub(sub, text)
-        self.store.log_event(self.session_id, "restore", {"aliases_restored": count})
+            out = self._restore_text(text, lambda _t: True, counts)
+        self.store.log_event(self.session_id, "restore", {"aliases_restored": sum(counts.values())})
         return out
 
     def merge(self, src_alias: str, dst_alias: str) -> None:

@@ -20,7 +20,7 @@ Privacy guard for agentic AI workflows. PII-Safe finds PII in logs, prompts, RAG
 | Part | What you get |
 |---|---|
 | **Core SDK + CLI** | Detection (regex + validators, name rules, optional spaCy), entity resolution, policies per hook, encrypted alias registry, audit log. |
-| **Agent integrations** | LangChain (sanitise Runnable, restore Runnable, guard-rail callback), LangGraph (sanitise node), MCP server (`piisafe mcp`). |
+| **Agent integrations** | LangChain (sanitise Runnable, restore Runnable, guard-rail callback, guarded tools), LangGraph (sanitise node), MCP server (`piisafe mcp`). Tools can receive real values per policy while the LLM only sees aliases. |
 | **Backend** | FastAPI REST API, SQLite or **PostgreSQL**, API keys with roles, and **managed master keys** in AWS KMS or HashiCorp Vault. |
 | **Dashboard** | Overview and risk analytics, a review queue for ambiguous name matches, a policy editor, sessions, the audit log, re-identification and API keys. |
 
@@ -216,7 +216,7 @@ piisafe scan examples/security.log --fail-over 50                   # CI / pre-c
 | `doctor` | Checks the installation, NER backend, key permissions and DB location. |
 
 Useful flags:
-- `--hook on_prompt|on_context|on_tool_call|on_memory|export` selects which policy applies.
+- `--hook on_prompt|on_context|on_tool_call|on_tool_result|on_memory|on_outbound|export` selects which policy applies.
 - `--policy-id NAME` forces a named policy set.
 - `--on-block fail|drop|redact` controls what happens when a `block` rule fires.
 - `--ephemeral` keeps everything in memory, so nothing is persisted and nothing can be restored.
@@ -294,9 +294,35 @@ with PIISafeGuard(policy="piisafe.yaml", session_id="INC-001") as guard:
     except PolicyBlockError as e:
         ...                                                     # e.entity_types, e.policy_name
     guard.restore("USER_001 approved it")                       # audited
+    guard.on_outbound(llm_answer).sanitised_text                # PII the model wrote itself; aliases kept
 ```
 
 `PIISafeGuard(...)` also accepts `database_url=`, `key_provider=`, `state_dir=` and `ephemeral=True`.
+
+#### Tools: the LLM sees aliases, the tool sees real values
+
+Wrap each tool. Parameters go through `on_tool_call`. Aliases are then swapped back to real values **only for the types the policy's `tools:` section lists for that tool**, and the result goes through `on_tool_result` before the model reads it:
+
+```yaml
+# piisafe.yaml
+tools:
+  lookup_user: {restore: [EMAIL_ADDRESS, USERNAME]}
+  "firewall_*": {restore: [IP_ADDRESS]}
+```
+
+```python
+@guard.wrap_tool                       # async functions work too
+def lookup_user(email: str) -> dict:   # receives raj.mehta@corp.com
+    return directory.find(email)       # its output is sanitised before the LLM reads it
+
+lookup_user(email="MAIL_001")          # what the LLM asked for -> {'email': 'MAIL_001', 'manager': 'USER_002', …}
+```
+
+- A tool that isn't listed receives aliases only.
+- Raw PII in the parameters still follows the `on_tool_call` rules, so a `SECRET` still blocks the call.
+- Each restore writes a `tool_restore` event (tool name, count and types, never values).
+- Results that aren't JSON-like fail closed: dataclasses and pydantic models become dicts, and other objects become `str()` and are scanned.
+- Without a decorator, use `guard.call_tool(name, fn, params)`, or `prepare_tool_call` and `on_tool_result` separately.
 
 ### LangChain
 
@@ -345,6 +371,8 @@ graph.add_edge("pii_guard", "agent")
 graph.add_edge("agent", END)
 app = graph.compile()
 ```
+
+For tools, wrap each one with `guard.as_tool(tool)` (= `guard_tool(guard, tool)`) and pass the wrapped tools to both `llm.bind_tools(...)` and `ToolNode(...)`. The name and argument schema are unchanged.
 
 The node returns the messages with the **same ids**, so the `add_messages` reducer *replaces* the originals. Raw text is not kept in the graph state or the checkpointer. Use `guard.as_langgraph_node(keys=("messages", "ticket"))` for other state keys. The node is idempotent, so you can also put it before every model call in a loop.
 
@@ -411,11 +439,12 @@ Generate one with `piisafe init`. The default policy documents itself. Key secti
 
 | Section | What it controls |
 |---|---|
-| `policies` | Rules per hook (`on_prompt`, `on_context`, `on_tool_call`, `on_memory`, `export`). First match wins; `'*'` matches any entity type. Actions: `allow`, `pseudonymise`, `redact`, `mask`, `block`. |
+| `policies` | Rules per hook (`on_prompt`, `on_context`, `on_tool_call`, `on_tool_result`, `on_memory`, `on_outbound`, `export`). First match wins; `'*'` matches any entity type. Actions: `allow`, `pseudonymise`, `redact`, `mask`, `block`. |
 | `allowlist` | Values that are never treated as PII, such as `127.0.0.1` or `root`. |
 | `custom_patterns` | Your own identifiers, for example `EMP-12345`. |
 | `field_hints` | For JSON/CSV, the field name implies the type: `src_ip`, `userEmail`. |
 | `resolution` | The merge / defer thresholds. |
+| `tools` | Per tool (name or glob): `restore: [TYPES]` or `true` lets a wrapped tool receive real values for those types. Default: aliases only. |
 
 Check a policy with `piisafe policy validate piisafe.yaml` and `piisafe policy show`. In the dashboard, the **Policy** page edits it live.
 
