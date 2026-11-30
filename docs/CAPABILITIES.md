@@ -148,7 +148,10 @@ The 3 wrong merges are real-name pairs one letter apart (Frances/Francis, Marina
 - `on_tool_result` and `on_outbound` hooks: done on 2026-11-30.
 - **Automatic restore on tool calls:** done on 2026-11-30. The policy's `tools:` section lists which entity types each tool (name or glob) may receive as real values; `guard.wrap_tool` / `guard.as_tool` (LangChain) apply it, and each restore is logged as a `tool_restore` event. This also fixed aliases being re-aliased when the LLM sends them back (`{"email": "MAIL_001"}` used to become `MAIL_002`).
 - OpenTelemetry spans: done on 2026-11-30 (`pip install 'piisafe[otel]'`). One span per hook call, wrapped tool call, restore and file run. Spans carry types, counts, scores and timings, never values. A test checks every span it produces for leaked values.
-- An end-to-end demo stack (Docker compose with Ollama).
+- **Pending (deferred on 2026-11-30): an end-to-end demo stack** (Docker compose with Ollama, a small agent and PII-Safe).
+  - Why deferred: the development VM has ~1.6 GB free RAM, no swap and no Docker, so it can't run a local LLM reliably. Phase 3 started without it; nothing depends on it.
+  - What's missing without it: a one-command showcase, and a check of how a *real* model treats aliases (e.g. rewriting `MAIL_001` as "mail 1"). Today's tool tests use scripted tool calls.
+  - Plan: build it together with the Phase 3 LLM proxy, which needs the same Ollama setup for testing. Three modes: a scripted model (no LLM, runs anywhere and in CI), Ollama with `qwen2.5:0.5b` on a small machine, and the full compose stack on a machine with 8 GB+ RAM.
 
 ### Phase 3: backend service
 

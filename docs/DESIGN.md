@@ -433,7 +433,7 @@ Accuracy is the product. A privacy tool that leaks, or that destroys the logs, w
 - OpenTelemetry spans (`telemetry.py`; `piisafe.sanitize`, `piisafe.tool`, `piisafe.restore`, `piisafe.process`), with no values in attributes: done on 2026-11-30. Record walks and file runs open one summarising span and suppress the inner ones, through a context variable.
 
 Still to do:
-- A Docker image and `docker-compose` with Ollama for end-to-end demos.
+- A `docker-compose` demo with Ollama for end-to-end runs: **deferred** (needs more RAM than the dev VM has). It will be built with the Phase 3 LLM proxy. See CAPABILITIES.md.
 
 ### Phase 3: backend service
 
