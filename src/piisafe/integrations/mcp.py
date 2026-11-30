@@ -21,7 +21,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from piisafe.config import default_state_dir
+from piisafe.config import default_state_dir, default_tenant
 from piisafe.guard import PIISafeGuard
 from piisafe.models import Action
 from piisafe.normalize import normalize_text
@@ -72,12 +72,14 @@ def build_server(
     database_url: str | None = None,
     key_provider: str | None = None,
     allow_restore: bool = False,
+    tenant: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8766,
 ) -> Any:
     pol = policy if isinstance(policy, Policy) else Policy.load(policy) if policy else Policy.default()
     state = Path(state_dir).expanduser() if state_dir else default_state_dir()
-    pool = GuardPool(state, lambda: pol, database_url=database_url, key_provider=key_provider)
+    tenant_id = tenant or default_tenant()
+    pool = GuardPool(state, lambda _t: pol, database_url=database_url, key_provider=key_provider)
     kwargs: dict[str, Any] = {"instructions": INSTRUCTIONS}
     if _Server.__name__ == "FastMCP":  # mcp 1.x takes the HTTP bind address here
         kwargs.update(host=host, port=port)
@@ -90,7 +92,7 @@ def build_server(
     @server.tool(description="Replace PII in text with stable aliases. Same session_id = same aliases.")
     def sanitize(text: str, session_id: str = "mcp-default", hook: str = "on_prompt") -> dict[str, Any]:
         _check(text, session_id, hook)
-        with pool.session(session_id) as guard:
+        with pool.session(session_id, tenant=tenant_id) as guard:
             r = guard.sanitize(text, hook, source="mcp")
         return {
             "sanitised_text": r.sanitised_text,
@@ -130,13 +132,13 @@ def build_server(
         @server.tool(description="Replace aliases (USER_001 …) with the real values. Audited. Returns real PII.")
         def restore(text: str, session_id: str) -> dict[str, Any]:
             _check(text, session_id)
-            with pool.session(session_id, create=False, store_exists=session_exists) as guard:
+            with pool.session(session_id, tenant=tenant_id, create=False, store_exists=session_exists) as guard:
                 return {"text": guard.restore(text)}
 
         def session_exists(sid: str) -> bool:
             store = open_store(database_url, state)
             try:
-                return store.get_session(sid) is not None
+                return store.scoped(tenant_id).get_session(sid) is not None
             finally:
                 store.close()
 

@@ -241,7 +241,8 @@ An exact canonical match is an **EXACT** hit.
 
 ```
 master key   (~/.piisafe/master.key, 0600, or $PIISAFE_MASTER_KEY)
-  └─ session key = HMAC-SHA256(master, session_id)     ← shareable for ONE session
+  └─ tenant key  = HMAC-SHA256(master, tenant_id)      ← 'default' tenant: the master key itself
+       └─ session key = HMAC-SHA256(tenant key, session_id)   ← shareable for ONE session
        ├─ Fernet (AES-128-CBC + HMAC) encrypts entity payloads
        └─ fingerprint key → HMAC fingerprints in DB and audit log
 ```
@@ -249,15 +250,19 @@ master key   (~/.piisafe/master.key, 0600, or $PIISAFE_MASTER_KEY)
 - **No plaintext PII on disk.** A test greps the database file to check this.
 - **Keyed hashes.** Fingerprints differ per session, so the same person can't be linked across sessions without the key. A plain SHA-256 of an IPv4 address is reversible: there are only 2³² of them.
 - **Wrong keys are rejected.** Each session stores a key-check value.
+- **Tenants are cryptographically separate.** A session key from one tenant opens nothing in another, even for the same session id. The `default` tenant derives exactly as before tenants existed, so upgraded databases keep their keys. Anyone holding the master key can still derive every tenant key; per-tenant master keys (Phase 3 item 3) will remove that.
 - **Re-identification is audited.** `restore`, `reidentify`, `merge`, and session key export each write an `events` row.
 
 ### 3.8 Storage and audit: `storage/`
 
-`Store` is a protocol; `SQLiteStore` is the v1 implementation.
+`Store` is a protocol; `SQLiteStore` and `PostgresStore` implement it through the shared `SQLStore`.
+
+**Tenants.** Every table except `meta` and `tenants` has a `tenant_id`, and it is part of each primary key (`(tenant_id, session_id, …)`). Filtering happens in one place: every `SQLStore` method filters on `self.tenant_id`. `store.scoped("acme")` returns a view on the same connection that can only see tenant `acme`, and the server's routes only ever receive such a view. Inserts have no default tenant, so a write that forgot it fails instead of landing in `default`. Only the tenant registry, the API-key lookup (a key decides its tenant) and `meta` are global. Schema v4 introduced this: older databases are rebuilt table by table into the `default` tenant (`V3_COLUMNS` in `sql.py`).
 
 | Table | Contents |
 |---|---|
-| `sessions` | id, key check, turn counter |
+| `tenants` | id, name, disabled |
+| `sessions` | tenant, id, key check, turn counter |
 | `entities` | alias, type, fingerprint, **encrypted payload**, mentions, merged_into |
 | `fingerprints` | (type, fingerprint) → alias; one row per variant |
 | `counters` | per-prefix alias counters |
@@ -441,9 +446,12 @@ Still to do:
 
 **Done since:** `PostgresStore` (advisory locks across hosts) and managed master keys wrapped by AWS KMS or Vault Transit (`keyproviders.py`, `piisafe master-key migrate`). The Docker compose file runs the dashboard with Postgres.
 
+**Multi-tenancy: done on 2026-11-30** (see §3.7 and §3.8). Shared database with `tenant_id` in every key; the tenant comes from the API key; per-tenant derived keys and dashboard policies; tenants managed from the CLI.
+
 Still to do for a hosted, multi-customer product:
 - Redis for hot session caches.
-- Multi-tenancy: tenant → policies → sessions. API keys, quotas, rate limits.
+- Quotas and rate limits per tenant.
+- PostgreSQL row-level security as a second guard on tenant isolation.
 - Per-tenant master keys, and GCP KMS / Azure Key Vault providers.
 - Versioned policies stored in the database (`Policy.from_dict` already validates them).
 - Deployment options:

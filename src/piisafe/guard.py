@@ -24,10 +24,10 @@ from typing import Any
 
 from piisafe import actions, scoring, telemetry
 from piisafe import entities as E
-from piisafe.config import default_state_dir
+from piisafe.config import DEFAULT_TENANT, default_state_dir, default_tenant
 from piisafe.crypto import KeyManager, SessionCrypto
 from piisafe.detection import DetectionCascade, NERDetector, SessionMemoryDetector, Tier1Detector
-from piisafe.exceptions import PolicyBlockError
+from piisafe.exceptions import PolicyBlockError, TenantError
 from piisafe.hooks import HookRegistry
 from piisafe.models import Action, Decision, Finding, SanitiseResult, Span
 from piisafe.normalize import normalize_text
@@ -87,6 +87,7 @@ class PIISafeGuard:
         ner: str | None = None,
         block_mode: str = "raise",
         create_keys: bool = True,
+        tenant: str | None = None,
     ) -> None:
         """
         Args:
@@ -103,6 +104,8 @@ class PIISafeGuard:
             ner: Override settings.ner (auto | spacy | gliner | heuristic | off).
             block_mode: "raise" -> PolicyBlockError; "redact" -> treat block as redact.
             create_keys: Generate a master key if none exists (False for read-only use).
+            tenant: Tenant the session belongs to (default: $PIISAFE_TENANT, else the store's
+                tenant, else 'default'). Must exist and be enabled; see `piisafe tenants`.
         """
         if isinstance(policy, Policy):
             self.policy = policy
@@ -117,17 +120,22 @@ class PIISafeGuard:
 
         if ephemeral:
             self.state_dir: Path | None = None
-            self.store: Store = store or SQLiteStore(":memory:")
+            root: Store = store or SQLiteStore(":memory:")
         else:
             self.state_dir = Path(state_dir).expanduser() if state_dir else default_state_dir()
-            self.store = store or open_store(database_url, self.state_dir)
+            root = store or open_store(database_url, self.state_dir)
+        self._root_store = root  # closed by close(); self.store may be a tenant view of it
+        if tenant is None:  # a store handed in decides its own tenant; otherwise $PIISAFE_TENANT
+            tenant = getattr(store, "tenant_id", DEFAULT_TENANT) if store is not None else default_tenant()
+        self.tenant: str = tenant
+        self.store = self._tenant_store(root, ephemeral and store is None)
         self.keys = KeyManager(
             self.state_dir,
             create=create_keys and session_key is None,
             provider="local" if ephemeral else key_provider,
             store=self.store,
         )
-        self.crypto = SessionCrypto(session_key or self.keys.session_key(self.session_id))
+        self.crypto = SessionCrypto(session_key or self.keys.session_key(self.session_id, self.tenant))
         self.registry = SessionRegistry(self.session_id, self.store, self.crypto, self.policy.aliases)
 
         st = self.policy.settings
@@ -623,7 +631,20 @@ class PIISafeGuard:
         self.store.log_event(self.session_id, "merge", {"src": src_alias, "dst": dst_alias})
 
     def session_key(self) -> str:
-        return self.keys.session_key(self.session_id)
+        return self.keys.session_key(self.session_id, self.tenant)
+
+    def _tenant_store(self, root: Store, private: bool) -> Store:
+        if getattr(root, "tenant_id", DEFAULT_TENANT) == self.tenant:
+            store = root
+        elif hasattr(root, "scoped"):
+            store = root.scoped(self.tenant)
+        else:
+            raise TenantError(f"this storage backend has no tenants; cannot use tenant '{self.tenant}'")
+        if hasattr(store, "require_tenant"):
+            if private and self.tenant != DEFAULT_TENANT:  # a throwaway in-memory store
+                store.create_tenant(self.tenant)  # type: ignore[attr-defined]
+            store.require_tenant()
+        return store
 
     # ============================================================== persistence
 
@@ -666,7 +687,7 @@ class PIISafeGuard:
 
     def close(self) -> None:
         self.flush()
-        self.store.close()
+        self._root_store.close()
 
     def __enter__(self) -> PIISafeGuard:
         return self

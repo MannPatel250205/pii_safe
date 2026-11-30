@@ -36,3 +36,7 @@ class SessionNotFoundError(PIISafeError):
 
 class AliasNotFoundError(PIISafeError):
     """The alias is not known in this session."""
+
+
+class TenantError(PIISafeError):
+    """The tenant id is invalid, unknown or disabled."""

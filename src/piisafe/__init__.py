@@ -8,6 +8,7 @@ from piisafe.exceptions import (
     PolicyBlockError,
     PolicyError,
     SessionNotFoundError,
+    TenantError,
 )
 from piisafe.guard import PIISafeGuard
 from piisafe.models import Action, Decision, Finding, SanitiseResult
@@ -26,5 +27,6 @@ __all__ = [
     "PolicyError",
     "SanitiseResult",
     "SessionNotFoundError",
+    "TenantError",
     "__version__",
 ]

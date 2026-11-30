@@ -125,7 +125,8 @@ def test_sqlite_upgrade_from_v2(tmp_path):
     conn.close()
     store = open_store(str(db))
     assert store.get_session("old")["version"] == 0
-    assert store.get_meta("schema_version") == "3"
+    assert store.get_session("old")["tenant_id"] == "default"
+    assert store.get_meta("schema_version") == "4"
     store.close()
 
 

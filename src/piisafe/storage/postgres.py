@@ -71,6 +71,10 @@ class PostgresStore(SQLStore):
     def _schema_sql(self) -> str:
         return SCHEMA.format(blob="BYTEA", real="DOUBLE PRECISION", serial="BIGSERIAL PRIMARY KEY")
 
+    def _has_table(self, table: str) -> bool:
+        row = self._one("SELECT to_regclass(?) IS NOT NULL AS present", (table,))
+        return bool(row and row["present"])
+
     def _schema_version(self) -> int:
         row = self._one("SELECT to_regclass('meta') IS NOT NULL AS present")
         if not row or not row["present"]:
@@ -91,9 +95,14 @@ class PostgresStore(SQLStore):
     def _lock_id(session_id: str) -> int:
         return int.from_bytes(hashlib.sha256(session_id.encode()).digest()[:8], "big", signed=True)
 
+    def _reset_serial(self, table: str) -> None:
+        self._exec(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                   f"COALESCE((SELECT MAX(id) FROM {table}), 0) + 1, false)")
+
     @contextmanager
     def session_lock(self, session_id: str) -> Iterator[None]:
         """Session-level advisory lock: exclusive across every replica and CLI host."""
+        session_id = self._lock_key(session_id)
         with self._lock:
             depth = self._held.get(session_id, 0)
             if depth == 0:
@@ -108,6 +117,6 @@ class PostgresStore(SQLStore):
                     del self._held[session_id]
                     self._conn.execute("SELECT pg_advisory_unlock(%s)", (self._lock_id(session_id),))
 
-    def close(self) -> None:
+    def _close(self) -> None:
         with self._lock:
             self._conn.close()

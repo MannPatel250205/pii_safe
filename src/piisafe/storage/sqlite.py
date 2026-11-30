@@ -42,7 +42,6 @@ class SQLiteStore(SQLStore):
         if not self._memory:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
-        self._tx_depth = 0
         self._apply_schema()
 
     # ------------------------------------------------------------ primitives
@@ -58,15 +57,12 @@ class SQLiteStore(SQLStore):
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
-        if self._tx_depth:
-            self._tx_depth += 1
-            try:
-                yield
-            finally:
-                self._tx_depth -= 1
+        # Nested calls join the open transaction. The connection's own flag (not a
+        # counter on self) is the truth, so scoped views sharing it agree.
+        if self._conn.in_transaction:
+            yield
             return
         self._conn.execute("BEGIN IMMEDIATE")
-        self._tx_depth = 1
         try:
             yield
         except BaseException:
@@ -74,11 +70,12 @@ class SQLiteStore(SQLStore):
             raise
         else:
             self._conn.execute("COMMIT")
-        finally:
-            self._tx_depth = 0
 
     def _schema_sql(self) -> str:
         return SCHEMA.format(blob="BLOB", real="REAL", serial="INTEGER PRIMARY KEY AUTOINCREMENT")
+
+    def _has_table(self, table: str) -> bool:
+        return self._one("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)) is not None
 
     def _schema_version(self) -> int:
         try:
@@ -90,7 +87,8 @@ class SQLiteStore(SQLStore):
     @contextmanager
     def session_lock(self, session_id: str) -> Iterator[None]:
         """Thread lock + advisory file lock, so the CLI and the server never interleave."""
-        key = f"{self.path}\x00{session_id}"
+        lock_key = self._lock_key(session_id)
+        key = f"{self.path}\x00{lock_key}"
         with _MEMORY_MUTEX:
             rlock = _MEMORY_LOCKS.setdefault(key, threading.RLock())
         with rlock:
@@ -99,7 +97,7 @@ class SQLiteStore(SQLStore):
                 return
             lock_dir = Path(self.path).parent / "locks"
             lock_dir.mkdir(exist_ok=True, mode=0o700)
-            name = hashlib.sha256(session_id.encode()).hexdigest()[:32]
+            name = hashlib.sha256(lock_key.encode()).hexdigest()[:32]
             with open(lock_dir / f"{name}.lock", "a+") as fh:
                 fcntl.flock(fh, fcntl.LOCK_EX)
                 try:
@@ -107,5 +105,5 @@ class SQLiteStore(SQLStore):
                 finally:
                     fcntl.flock(fh, fcntl.LOCK_UN)
 
-    def close(self) -> None:
+    def _close(self) -> None:
         self._conn.close()

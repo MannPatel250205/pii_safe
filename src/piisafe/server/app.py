@@ -41,11 +41,12 @@ from piisafe.exceptions import (
 from piisafe.guard import PIISafeGuard
 from piisafe.io import FORMATS, BlockedAt, Processor, detect_format
 from piisafe.normalize import normalize_text
-from piisafe.policy import STORED_POLICY_KEY, STORED_POLICY_VERSION_KEY, Policy
+from piisafe.policy import Policy, stored_policy_keys
 from piisafe.runs import record_run
 from piisafe.server.auth import ROLES, authenticate, create_api_key
 from piisafe.server.pool import GuardPool
 from piisafe.storage import SQLStore, open_store
+from piisafe.storage.sql import DEFAULT_TENANT
 
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 MAX_TEXT = 1_000_000  # characters per /api/sanitize call
@@ -99,25 +100,31 @@ class KeyIn(BaseModel):
 
 
 class PolicyManager:
-    """The active policy, shared by every replica.
+    """One tenant's active policy, shared by every replica.
 
-    Precedence: an explicit --policy file (edits are written back to it), else the
-    policy stored in the database (edited from the dashboard), else the built-in
-    default. Replicas notice a policy saved elsewhere within RELOAD_S seconds.
+    'default' tenant: an explicit --policy file (edits are written back to it), else
+    the policy stored in the database (edited from the dashboard), else the built-in
+    default. Other tenants: their own stored policy, else the server's base policy
+    (the --policy file or the built-in default); their edits always go to the
+    database, never to the shared file. Replicas notice a saved policy within RELOAD_S.
     """
 
-    META_YAML = STORED_POLICY_KEY
-    META_VERSION = STORED_POLICY_VERSION_KEY
     RELOAD_S = 5.0
 
-    def __init__(self, open_db: Callable[[], Any], explicit: Path | None, legacy_file: Path | None = None) -> None:
+    def __init__(
+        self, open_db: Callable[[], Any], explicit: Path | None, legacy_file: Path | None = None,
+        tenant: str = DEFAULT_TENANT,
+    ) -> None:
         self._open_db = open_db
-        self.file = explicit
+        self.tenant = tenant
+        self.META_YAML, self.META_VERSION = stored_policy_keys(tenant)
+        self.base_file = explicit
+        self.file = explicit if tenant == DEFAULT_TENANT else None
         self._lock = threading.Lock()
         self._version: str | None = None
         self._checked = 0.0
         self.on_change: Callable[[], None] = lambda: None
-        if self.file is None and legacy_file is not None and legacy_file.exists():
+        if tenant == DEFAULT_TENANT and self.file is None and legacy_file is not None and legacy_file.exists():
             # v0.1 saved dashboard edits to <state>/policy.yaml: import once.
             with self._open_db() as st:
                 if st.get_meta(self.META_YAML) is None:
@@ -129,14 +136,17 @@ class PolicyManager:
 
     @property
     def location(self) -> str:
-        return str(self.file) if self.file else "database (meta: policy.yaml)"
+        return str(self.file) if self.file else f"database (meta: {self.META_YAML})"
+
+    def _base(self) -> Policy:
+        return Policy.load(self.base_file) if self.base_file else Policy.default()
 
     def _load(self) -> Policy:
         if self.file is not None:
             return Policy.load(self.file)
         with self._open_db() as st:
             self._version = st.get_meta(self.META_VERSION)
-            return Policy.from_store(st) or Policy.default()
+            return Policy.from_store(st) or self._base()
 
     def get(self) -> Policy:
         if self.file is None and time.monotonic() - self._checked > self.RELOAD_S:
@@ -154,7 +164,11 @@ class PolicyManager:
             return self.file.read_text("utf-8")
         with self._open_db() as st:
             text = st.get_meta(self.META_YAML)
-        return text or resources.files("piisafe").joinpath("policies/default.yaml").read_text("utf-8")
+        if text:
+            return text
+        if self.base_file is not None:
+            return self.base_file.read_text("utf-8")
+        return resources.files("piisafe").joinpath("policies/default.yaml").read_text("utf-8")
 
     @staticmethod
     def validate(text: str) -> Policy:
@@ -240,19 +254,34 @@ def create_app(
         d.mkdir(exist_ok=True, mode=0o700)
 
     @contextmanager
-    def db() -> Iterator[SQLStore]:
+    def db(tenant: str = DEFAULT_TENANT) -> Iterator[SQLStore]:
+        """A store limited to *tenant*. Routes only ever use db(user["tenant_id"])."""
         store = open_store(database_url, state)
         try:
-            yield store
+            yield store if tenant == DEFAULT_TENANT else store.scoped(tenant)
         finally:
             store.close()
 
     with db():
         pass  # create / migrate the schema up front
 
-    policies = PolicyManager(db, Path(policy_path) if policy_path else None, legacy_file=state / "policy.yaml")
-    pool = GuardPool(state, policies.get, database_url=database_url, key_provider=key_provider)
-    policies.on_change = pool.invalidate
+    explicit_policy = Path(policy_path) if policy_path else None
+    managers: dict[str, PolicyManager] = {}
+    managers_lock = threading.Lock()
+    pool: GuardPool
+
+    def policies_for(tenant: str) -> PolicyManager:
+        with managers_lock:
+            pm = managers.get(tenant)
+            if pm is None:
+                pm = PolicyManager(lambda: db(tenant), explicit_policy, legacy_file=state / "policy.yaml",
+                                   tenant=tenant)
+                pm.on_change = lambda: pool.invalidate()
+                managers[tenant] = pm
+            return pm
+
+    policies = policies_for(DEFAULT_TENANT)
+    pool = GuardPool(state, lambda t: policies_for(t).get(), database_url=database_url, key_provider=key_provider)
     max_upload = max_upload_mb * 1024 * 1024
 
     @asynccontextmanager
@@ -265,9 +294,11 @@ def create_app(
     app.state.pool = pool
     app.state.policies = policies
 
-    def session_exists(sid: str) -> bool:
-        with db() as s:
-            return s.get_session(sid) is not None
+    def exists_in(tenant: str) -> Callable[[str], bool]:
+        def session_exists(sid: str) -> bool:
+            with db(tenant) as s:
+                return s.get_session(sid) is not None
+        return session_exists
 
     # ------------------------------------------------------------------ auth
 
@@ -280,6 +311,8 @@ def create_app(
             user = authenticate(s, key)
         if user is None:
             raise HTTPException(401, "invalid or revoked API key", headers={"WWW-Authenticate": "Bearer"})
+        if user["tenant_disabled"]:
+            raise HTTPException(403, f"tenant '{user['tenant_id']}' is disabled")
         return user
 
     def admin(user: Annotated[dict, Depends(current_user)]) -> dict[str, Any]:
@@ -323,9 +356,9 @@ def create_app(
 
     @app.get("/api/me")
     def me(user: User) -> dict[str, Any]:
-        pol = policies.get()
+        pol = policies_for(user["tenant_id"]).get()
         return {
-            "name": user["name"], "role": user["role"], "version": __version__,
+            "name": user["name"], "role": user["role"], "tenant": user["tenant_id"], "version": __version__,
             "hooks": pol.hook_names(), "policy_ids": pol.policy_names(), "formats": list(FORMATS),
             "max_upload_mb": max_upload_mb,
         }
@@ -336,7 +369,7 @@ def create_app(
     def sanitize(body: SanitizeIn, user: User) -> dict[str, Any]:
         sid = _check_session(body.session_id or f"api-{time.strftime('%Y%m%d')}")
         hook = _check_hook(body.hook)
-        with pool.session(sid) as guard:
+        with pool.session(sid, tenant=user["tenant_id"]) as guard:
             guard.block_mode = "redact" if body.on_block == "redact" else "raise"
             try:
                 r = guard.sanitize(body.text, hook, policy_id=body.policy_id, source="api")
@@ -379,7 +412,7 @@ def create_app(
         out_path = outputs / f"{run_id}{_OUTPUT_EXT[kind]}"
         t0 = time.perf_counter()
         try:
-            with pool.session(sid) as guard:
+            with pool.session(sid, tenant=user["tenant_id"]) as guard:
                 guard.block_mode = "redact" if on_block == "redact" else "raise"
                 try:
                     with open(tmp_in, encoding="utf-8", errors="surrogateescape", newline="") as src, \
@@ -411,7 +444,7 @@ def create_app(
     @app.post("/api/scan")
     def scan(body: ScanIn, user: User) -> dict[str, Any]:
         hook = _check_hook(body.hook)
-        guard = PIISafeGuard(policies.get(), "scan", ephemeral=True, block_mode="redact")
+        guard = PIISafeGuard(policies_for(user["tenant_id"]).get(), "scan", ephemeral=True, block_mode="redact")
         try:
             rows = []
             for n, line in enumerate(body.text.splitlines() or [""], 1):
@@ -427,13 +460,13 @@ def create_app(
 
     @app.get("/api/runs")
     def runs(user: User, limit: int = Query(50, le=500), session_id: str | None = None) -> list[dict]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             items = s.query_runs(limit, session_id)
         return [_public_run(r, outputs) for r in items]
 
     @app.get("/api/runs/{run_id}/output")
     def run_output(run_id: str, user: User) -> FileResponse:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             run = s.get_run(run_id)
         if run is None or not run.get("output_path"):
             raise HTTPException(404, "no output for this run")
@@ -447,7 +480,7 @@ def create_app(
 
     @app.get("/api/stats")
     def stats(user: User, days: int = Query(30, ge=1, le=365)) -> dict[str, Any]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             data = s.stats(days)
             data["pending_reviews"] = len(s.pending_reviews(1000))
             data["recent_runs"] = [_public_run(r, outputs) for r in s.query_runs(8)]
@@ -455,12 +488,12 @@ def create_app(
 
     @app.get("/api/sessions")
     def sessions(user: User) -> list[dict[str, Any]]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             return s.list_sessions()
 
     @app.get("/api/sessions/{session_id}")
     def session_detail(session_id: str, user: User) -> dict[str, Any]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             info = s.get_session(session_id)
             if info is None:
                 raise HTTPException(404, "session not found")
@@ -473,8 +506,8 @@ def create_app(
 
     @app.delete("/api/sessions/{session_id}")
     def delete_session(session_id: str, user: Admin) -> dict[str, Any]:
-        pool.drop(session_id)
-        with db() as s:
+        pool.drop(session_id, user["tenant_id"])
+        with db(user["tenant_id"]) as s:
             for r in s.query_runs(10_000, session_id):
                 if r.get("output_path"):
                     Path(r["output_path"]).unlink(missing_ok=True)
@@ -493,7 +526,7 @@ def create_app(
         limit: int = Query(100, le=1000),
         offset: int = Query(0, ge=0),
     ) -> list[dict[str, Any]]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             rows = s.query_audit(session_id, decision, entity_type, limit, offset)
         for r in rows:
             r.pop("value_hash", None)
@@ -501,19 +534,20 @@ def create_app(
 
     @app.get("/api/events")
     def events(user: Admin, session_id: str | None = None, limit: int = Query(100, le=1000)) -> list[dict]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             return s.query_events(session_id, limit)
 
     # ------------------------------------------------------------- review
 
     @app.get("/api/reviews")
     def reviews(user: User) -> list[dict[str, Any]]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             return s.pending_reviews()
 
     @app.post("/api/reviews")
     def review(body: ReviewIn, user: User) -> dict[str, Any]:
-        with pool.session(body.session_id, create=False, store_exists=session_exists) as guard:
+        with pool.session(body.session_id, tenant=user["tenant_id"], create=False,
+                          store_exists=exists_in(user["tenant_id"])) as guard:
             if body.decision == "merge":
                 guard.merge(body.alias, body.candidate)
             guard.store.record_review(  # type: ignore[attr-defined]
@@ -527,7 +561,8 @@ def create_app(
 
     @app.post("/api/restore")
     def restore(body: RestoreIn, user: Admin) -> dict[str, Any]:
-        with pool.session(body.session_id, create=False, store_exists=session_exists) as guard:
+        with pool.session(body.session_id, tenant=user["tenant_id"], create=False,
+                          store_exists=exists_in(user["tenant_id"])) as guard:
             text = guard.restore(body.text)
             guard.store.log_event(body.session_id, "restore_by", {"by": user["name"]})
         return {"text": text}
@@ -535,7 +570,8 @@ def create_app(
     @app.post("/api/reidentify")
     def reidentify(body: ReidentifyIn, user: Admin) -> list[dict[str, Any]]:
         out = []
-        with pool.session(body.session_id, create=False, store_exists=session_exists) as guard:
+        with pool.session(body.session_id, tenant=user["tenant_id"], create=False,
+                          store_exists=exists_in(user["tenant_id"])) as guard:
             for alias in body.aliases:
                 try:
                     out.append(guard.reidentify(alias))
@@ -548,46 +584,48 @@ def create_app(
 
     @app.get("/api/policy")
     def get_policy(user: User) -> dict[str, Any]:
-        pol = policies.get()
-        return {"yaml": policies.text(), "path": policies.location, "source": pol.source,
+        pm = policies_for(user["tenant_id"])
+        pol = pm.get()
+        return {"yaml": pm.text(), "path": pm.location, "source": pol.source,
                 "policy_ids": pol.policy_names(), "hooks": pol.hook_names(), "matrix": pol.matrix()}
 
     @app.post("/api/policy/validate")
     def validate_policy(body: PolicyIn, user: User) -> dict[str, Any]:
         try:
-            pol = policies.validate(body.yaml)
+            pol = PolicyManager.validate(body.yaml)
         except PolicyError as exc:
             return {"valid": False, "error": str(exc)}
         return {"valid": True, "policy_ids": pol.policy_names(), "hooks": pol.hook_names(), "matrix": pol.matrix()}
 
     @app.put("/api/policy")
     def put_policy(body: PolicyIn, user: Admin) -> dict[str, Any]:
+        pm = policies_for(user["tenant_id"])
         try:
-            pol = policies.save(body.yaml)
+            pol = pm.save(body.yaml)
         except PolicyError as exc:
             raise HTTPException(422, str(exc)) from exc
         pool.invalidate()
-        with db() as s:
-            s.log_event("", "policy_update", {"by": user["name"], "where": policies.location})
+        with db(user["tenant_id"]) as s:
+            s.log_event("", "policy_update", {"by": user["name"], "where": pm.location})
         return {"saved": True, "policy_ids": pol.policy_names(), "hooks": pol.hook_names()}
 
     # ------------------------------------------------------------- api keys
 
     @app.get("/api/keys")
     def list_keys(user: Admin) -> list[dict[str, Any]]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             return s.list_api_keys()
 
     @app.post("/api/keys")
     def new_key(body: KeyIn, user: Admin) -> dict[str, Any]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             key_id, key = create_api_key(s, body.name, body.role)
             s.log_event("", "api_key_created", {"by": user["name"], "id": key_id, "role": body.role})
         return {"id": key_id, "key": key, "role": body.role, "name": body.name}
 
     @app.delete("/api/keys/{key_id}")
     def revoke_key(key_id: str, user: Admin) -> dict[str, Any]:
-        with db() as s:
+        with db(user["tenant_id"]) as s:
             keys = {k["id"]: k for k in s.list_api_keys()}
             k = keys.get(key_id)
             if k is None or k["revoked"]:

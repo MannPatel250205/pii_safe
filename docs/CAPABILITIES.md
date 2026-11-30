@@ -156,7 +156,8 @@ The 3 wrong merges are real-name pairs one letter apart (Frances/Francis, Marina
 ### Phase 3: backend service
 
 - Redis for hot session caches.
-- Multi-tenancy (tenant → policies → sessions), quotas and rate limits.
+- **Multi-tenancy: done on 2026-11-30.** Tenant → policies → sessions in one shared database, with `tenant_id` in every key and the filter enforced inside the store (`store.scoped(tenant)`). On the API the tenant comes from the API key. Each tenant has its own derived key, dashboard policy, API keys and usage. Tenants are managed from the CLI (`piisafe tenants`). Existing databases migrate into a `default` tenant with unchanged keys; tested on a real v3 database. **Not yet tested on PostgreSQL** (CI is blocked); PostgreSQL row-level security is a planned second guard.
+- Quotas and rate limits per tenant.
 - Per-tenant master keys, plus GCP KMS and Azure Key Vault providers.
 - Versioned policies stored in the database.
 - A sidecar or HTTP-proxy deployment in front of the LLM provider, so customers need no code changes.

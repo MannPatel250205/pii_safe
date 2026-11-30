@@ -24,3 +24,5 @@ report*.json
 .idea/
 .vscode/
 .DS_Store
+# test fixtures: synthetic data only (the fixture key lives in the test file)
+!tests/fixtures/*.db

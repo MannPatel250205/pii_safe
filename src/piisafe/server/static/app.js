@@ -79,7 +79,7 @@ function start(user) {
   const sidebar = h("aside", { class: "sidebar" },
     h("div", { class: "brand" }, icon("shield"), "PII-Safe"), nav,
     h("div", { class: "sidebar-foot" },
-      h("div", { class: "who" }, h("b", null, me.name), h("span", { class: "muted small" }, `${me.role} · v${me.version}`)),
+      h("div", { class: "who" }, h("b", null, me.name), h("span", { class: "muted small" }, `${me.tenant && me.tenant !== "default" ? me.tenant + " · " : ""}${me.role} · v${me.version}`)),
       h("div", { class: "row" },
         h("button", { class: "btn sm", onclick: cycleTheme, title: "Theme: system / light / dark" }, icon("sun"), "Theme"),
         h("button", { class: "btn sm", onclick: () => { auth.clear(); me = null; location.hash = ""; login(); } }, icon("logout"), "Sign out"))));

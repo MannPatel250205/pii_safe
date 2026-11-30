@@ -1,4 +1,4 @@
-"""Long-lived guards, one per session, each behind its own (in-process) lock.
+"""Long-lived guards, one per (tenant, session), each behind its own (in-process) lock.
 
 Loading a session decrypts its whole registry, so guards are cached (LRU).
 The per-session lock is what keeps aliases correct under concurrency: two
@@ -13,16 +13,19 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from piisafe.config import DEFAULT_TENANT
 from piisafe.exceptions import SessionNotFoundError
 from piisafe.guard import PIISafeGuard
 from piisafe.policy import Policy
+
+_Key = tuple[str, str]  # (tenant, session_id)
 
 
 class GuardPool:
     def __init__(
         self,
         state_dir: Path,
-        policy: Callable[[], Policy],
+        policy: Callable[[str], Policy],
         max_size: int = 32,
         database_url: str | None = None,
         key_provider: str | None = None,
@@ -32,37 +35,41 @@ class GuardPool:
         self._key_provider = key_provider
         self._policy = policy
         self._max = max_size
-        self._guards: OrderedDict[str, PIISafeGuard] = OrderedDict()
-        self._built_at: dict[str, int] = {}
+        self._guards: OrderedDict[_Key, PIISafeGuard] = OrderedDict()
+        self._built_at: dict[_Key, int] = {}
         self._generation = 0
-        self._locks: dict[str, threading.Lock] = {}
+        self._locks: dict[_Key, threading.Lock] = {}
         self._mutex = threading.Lock()
 
-    def _lock_for(self, session_id: str) -> threading.Lock:
+    def _lock_for(self, key: _Key) -> threading.Lock:
         with self._mutex:
-            return self._locks.setdefault(session_id, threading.Lock())
+            return self._locks.setdefault(key, threading.Lock())
 
     @contextmanager
-    def session(self, session_id: str, *, create: bool = True, store_exists: Callable[[str], bool] | None = None
-                ) -> Iterator[PIISafeGuard]:
-        lock = self._lock_for(session_id)
+    def session(
+        self, session_id: str, *, tenant: str = DEFAULT_TENANT, create: bool = True,
+        store_exists: Callable[[str], bool] | None = None,
+    ) -> Iterator[PIISafeGuard]:
+        key = (tenant, session_id)
+        lock = self._lock_for(key)
         with lock:
-            guard = self._guards.get(session_id)
-            if guard is not None and self._built_at.get(session_id) != self._generation:
+            guard = self._guards.get(key)
+            if guard is not None and self._built_at.get(key) != self._generation:
                 with self._mutex:  # policy changed since this guard was built: rebuild it
-                    self._guards.pop(session_id, None)
+                    self._guards.pop(key, None)
                 guard.close()
                 guard = None
             if guard is None:
                 if not create and store_exists is not None and not store_exists(session_id):
                     raise SessionNotFoundError(f"session '{session_id}' not found")
-                guard = PIISafeGuard(self._policy(), session_id, state_dir=self.state_dir,
-                                     database_url=self._database_url, key_provider=self._key_provider)
+                guard = PIISafeGuard(self._policy(tenant), session_id, state_dir=self.state_dir,
+                                     database_url=self._database_url, key_provider=self._key_provider,
+                                     tenant=tenant)
                 with self._mutex:
-                    self._guards[session_id] = guard
-                    self._built_at[session_id] = self._generation
+                    self._guards[key] = guard
+                    self._built_at[key] = self._generation
             with self._mutex:
-                self._guards.move_to_end(session_id)
+                self._guards.move_to_end(key)
             try:
                 # exclusive(): cross-process lock + reload if another replica / the CLI
                 # changed this session; writes everything back on exit.
@@ -77,15 +84,16 @@ class GuardPool:
             with self._mutex:
                 if len(self._guards) <= self._max:
                     return
-                sid = next(iter(self._guards))
-            self.drop(sid)
+                tenant, sid = next(iter(self._guards))
+            self.drop(sid, tenant)
 
-    def drop(self, session_id: str) -> None:
+    def drop(self, session_id: str, tenant: str = DEFAULT_TENANT) -> None:
         """Close and forget a session's guard (after delete, merge-by-CLI, policy change)."""
-        lock = self._lock_for(session_id)
+        key = (tenant, session_id)
+        lock = self._lock_for(key)
         with lock:
             with self._mutex:
-                guard = self._guards.pop(session_id, None)
+                guard = self._guards.pop(key, None)
             if guard is not None:
                 guard.close()
 
@@ -96,6 +104,6 @@ class GuardPool:
 
     def clear(self) -> None:
         with self._mutex:
-            sids = list(self._guards)
-        for sid in sids:
-            self.drop(sid)
+            keys = list(self._guards)
+        for tenant, sid in keys:
+            self.drop(sid, tenant)

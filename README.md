@@ -107,9 +107,10 @@ set -a && . ./.env && set +a              # load it for the CLI / SDK (docker co
 | `PIISAFE_MASTER_KEY` | none | Provider `env`: the master key itself, injected by your secrets manager. |
 | `PIISAFE_KMS_KEY_ID`, `AWS_REGION`, AWS credentials | none | Provider `aws-kms`. |
 | `VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_CACERT`, `PIISAFE_VAULT_KEY`, `PIISAFE_VAULT_MOUNT` | mount `transit`, key `piisafe` | Provider `vault-transit`. |
+| `PIISAFE_TENANT` | `default` | The CLI / SDK / MCP server should work in another tenant (see [Tenants](#tenants)). |
 | `POSTGRES_PASSWORD` | none | Only for `docker compose`, which creates the bundled Postgres. |
 
-Every variable also has a CLI flag (`--state-dir`, `--database-url`, `--key-provider`) and an SDK argument (`state_dir=`, `database_url=`, `key_provider=`).
+Every variable also has a CLI flag (`--state-dir`, `--database-url`, `--key-provider`, `--tenant`) and an SDK argument (`state_dir=`, `database_url=`, `key_provider=`, `tenant=`).
 
 **PII-Safe does not call any LLM, so it needs no LLM API key.** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and similar belong to *your* agent code and are read by those SDKs directly.
 
@@ -275,6 +276,24 @@ curl -s localhost:8765/api/sanitize -H "Authorization: Bearer $PIISAFE_API_KEY" 
 | `GET/POST/DELETE /api/keys`, `GET /api/events` | admin | Key management, activity log |
 
 A `block` rule returns HTTP **409** with the entity types and the matching policy, never the value.
+
+### Tenants
+
+One deployment can serve several customers (tenants). Each tenant has its own sessions, audit log, runs, review queue, API keys, usage figures and dashboard policy. The same session id in two tenants is two unrelated sessions.
+
+```bash
+piisafe tenants create acme --name "Acme Corp"
+piisafe keys create acme-admin --role admin --tenant acme     # give this key to Acme
+piisafe tenants list
+piisafe tenants disable acme                                   # its keys are refused; data is kept
+```
+
+- **On the REST API and dashboard, the tenant comes from the API key**, never from the request. A key only sees its own tenant.
+- **CLI, SDK and MCP server:** `--tenant acme`, `tenant="acme"` or `PIISAFE_TENANT=acme`. An unknown or disabled tenant is an error; it is never created silently.
+- **Keys:** each tenant's session keys are derived from its own tenant key, so a session key from one tenant opens nothing in another.
+- **Policy:** a tenant's dashboard edits apply only to that tenant. Until it saves one, it uses the server's base policy (`--policy` file or built-in), not the `default` tenant's edits.
+- **Upgrading:** existing databases are migrated on first start. All existing data becomes the `default` tenant, keys and aliases are unchanged, and nothing needs to be configured. **Back up the database first**: the migration rebuilds every table.
+- Tenants are managed from the CLI only, by someone with access to the server and database. There is no tenant-management API yet.
 
 ### Python SDK
 

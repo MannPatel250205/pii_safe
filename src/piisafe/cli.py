@@ -34,7 +34,7 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeR
 from rich.table import Table
 
 from piisafe import __version__
-from piisafe.config import DB_FILE, default_state_dir, find_policy_file
+from piisafe.config import DB_FILE, DEFAULT_TENANT, default_state_dir, default_tenant, find_policy_file
 from piisafe.exceptions import PIISafeError
 from piisafe.guard import PIISafeGuard
 from piisafe.io import FORMATS, BlockedAt, Processor, RunStats, detect_format
@@ -117,12 +117,29 @@ def _read_key(a: argparse.Namespace) -> str | None:
     return None
 
 
-def _open_db(a: argparse.Namespace, must_exist: bool = True):  # noqa: ANN202
-    """Open the configured database, or None if it is local SQLite and was never created."""
+def _tenant(a: argparse.Namespace) -> str:
+    return getattr(a, "tenant", None) or default_tenant()
+
+
+def _open_db(a: argparse.Namespace, must_exist: bool = True, global_: bool = False):  # noqa: ANN202
+    """Open the configured database for --tenant, or None if it is local SQLite and was never created.
+
+    global_=True returns the unscoped store (tenant registry, master key).
+    """
     url = database_url(getattr(a, "database_url", None))
     if url is None and must_exist and not (_state_dir(a) / DB_FILE).exists():
         return None
-    return open_store(url, _state_dir(a))
+    store = open_store(url, _state_dir(a))
+    tenant = _tenant(a)
+    if global_ or tenant == DEFAULT_TENANT:
+        return store
+    view = store.scoped(tenant, owning=True)
+    try:
+        view.require_tenant()
+    except PIISafeError:
+        view.close()
+        raise
+    return view
 
 
 def _where(a: argparse.Namespace) -> str:
@@ -258,7 +275,7 @@ def cmd_sanitize(a: argparse.Namespace) -> int:
     guard = PIISafeGuard(
         policy, session, state_dir=a.state_dir, ephemeral=a.ephemeral, ner=a.ner,
         block_mode="redact" if a.on_block == "redact" else "raise",
-        database_url=a.database_url, key_provider=a.key_provider,
+        database_url=a.database_url, key_provider=a.key_provider, tenant=_tenant(a),
     )
     source = a.input if a.input not in (None, "-") else "<stdin>"
     prog = _progress(a.input, a.quiet)
@@ -669,7 +686,8 @@ def cmd_mcp(a: argparse.Namespace) -> int:
     if a.transport != "stdio":  # stdout carries the protocol on stdio, so only talk on stderr
         err.print(f"MCP endpoint: [bold]http://{a.host}:{a.port}/mcp[/]   state: {_state_dir(a)}")
     mcp_server.run(a.transport, a.host, a.port, policy=_load_policy(a), state_dir=_state_dir(a),
-                   database_url=a.database_url, key_provider=a.key_provider, allow_restore=a.allow_restore)
+                   database_url=a.database_url, key_provider=a.key_provider, allow_restore=a.allow_restore,
+                   tenant=_tenant(a))
     return EXIT_OK
 
 
@@ -706,6 +724,44 @@ def cmd_keys(a: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_tenants(a: argparse.Namespace) -> int:
+    from piisafe.storage.sql import check_tenant_id
+
+    store = _open_db(a, must_exist=False, global_=True)
+    try:
+        if a.action == "list":
+            t = Table()
+            for c in ("tenant", "name", "sessions", "api keys", "created", "status"):
+                t.add_column(c)
+            for row in store.list_tenants():
+                t.add_row(row["tenant_id"], row["name"], str(row["sessions"]), str(row["api_keys"]),
+                          _fmt_ts(row["created_at"]), "[red]disabled[/]" if row["disabled"] else "[green]active[/]")
+            out.print(t)
+            return EXIT_OK
+        if not a.tenant_id:
+            err.print(f"[red]usage: piisafe tenants {a.action} TENANT_ID[/]")
+            return EXIT_USAGE
+        tid = check_tenant_id(a.tenant_id)
+        if a.action == "create":
+            if not store.create_tenant(tid, a.name):
+                err.print(f"[red]tenant '{tid}' already exists[/]")
+                return EXIT_ERROR
+            store.scoped(tid).log_event("", "tenant_created", {"by": "cli"})
+            err.print(f"[green]created[/] tenant '{tid}'. Give it an admin key:\n"
+                      f"  piisafe keys create {tid}-admin --role admin --tenant {tid}")
+        else:
+            disabled = a.action == "disable"
+            if not store.set_tenant_disabled(tid, disabled):
+                err.print(f"[red]tenant '{tid}' not found[/]")
+                return EXIT_ERROR
+            store.scoped(tid).log_event("", f"tenant_{a.action}d", {"by": "cli"})
+            err.print(f"[green]{a.action}d[/] tenant '{tid}'"
+                      + (" (its API keys are refused; data is kept)" if disabled else ""))
+    finally:
+        store.close()
+    return EXIT_OK
+
+
 def cmd_master_key(a: argparse.Namespace) -> int:
     """Inspect the master key source, or move an existing key into AWS KMS / Vault."""
     import json as _json
@@ -713,7 +769,7 @@ def cmd_master_key(a: argparse.Namespace) -> int:
     from piisafe.crypto import KeyManager
     from piisafe.keyproviders import WRAPPED_META_KEY, managed_provider, provider_name
 
-    store = _open_db(a, must_exist=False)
+    store = _open_db(a, must_exist=False, global_=True)
     try:
         wrapped = store.get_meta(WRAPPED_META_KEY)
         if a.action == "status":
@@ -770,6 +826,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "else SQLite in the state dir)")
     common.add_argument("--key-provider", choices=("local", "env", "aws-kms", "vault-transit"),
                         help="master key source (default $PIISAFE_KEY_PROVIDER, else local file)")
+    common.add_argument("--tenant", help="tenant to work in (default $PIISAFE_TENANT, else 'default')")
 
     detect = argparse.ArgumentParser(add_help=False)
     detect.add_argument("--hook", default="on_prompt",
@@ -881,6 +938,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", nargs="?", help="create: key name · revoke: key id")
     s.add_argument("--role", choices=("analyst", "admin"), default="analyst")
     s.set_defaults(func=cmd_keys)
+
+    s = sub.add_parser("tenants", parents=[common], help="create / list / disable tenants")
+    s.add_argument("action", choices=("create", "list", "disable", "enable"))
+    s.add_argument("tenant_id", nargs="?", help="1-32 chars of a-z, 0-9 and '-'")
+    s.add_argument("--name", help="create: display name")
+    s.set_defaults(func=cmd_tenants)
 
     s = sub.add_parser("master-key", parents=[common], help="master key status / move it into AWS KMS or Vault")
     s.add_argument("action", choices=("status", "migrate"))

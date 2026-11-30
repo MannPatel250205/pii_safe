@@ -1,7 +1,8 @@
 """Key hierarchy.
 
     master key (file 0600, $PIISAFE_MASTER_KEY, or wrapped by AWS KMS / Vault — keyproviders.py)
-      └── session key = HMAC(master, session_id)      # shareable per incident
+      └── tenant key  = HMAC(master, tenant_id)        # 'default' tenant: the master key itself
+            └── session key = HMAC(tenant key, session_id)  # shareable per incident
             ├── Fernet encryption of entity payloads   # reversible, needs the key
             └── fingerprint key = HMAC(session, ...)   # keyed hashes in DB + audit
 
@@ -10,6 +11,9 @@ lists are small, so an unkeyed hash of a PII value is reversible by brute
 force. Without the key, fingerprints in the audit log reveal nothing.
 
 Handing someone a *session* key lets them re-identify that one session only.
+A session key from one tenant opens nothing in another, even for the same
+session id. The 'default' tenant derives exactly as before tenants existed, so
+existing sessions keep their keys.
 """
 
 from __future__ import annotations
@@ -136,10 +140,16 @@ class KeyManager:
             raise KeyMismatchError("no master key available")
         return self._master
 
-    def session_key(self, session_id: str) -> str:
+    def tenant_key(self, tenant_id: str) -> bytes:
         if self._master is None:
             raise KeyMismatchError("no master key available; pass a session key instead")
-        return _b64(hmac.new(self._master, b"piisafe:session:" + session_id.encode(), hashlib.sha256).digest())
+        if tenant_id == "default":
+            return self._master
+        return hmac.new(self._master, b"piisafe:tenant:" + tenant_id.encode(), hashlib.sha256).digest()
+
+    def session_key(self, session_id: str, tenant_id: str = "default") -> str:
+        key = self.tenant_key(tenant_id)
+        return _b64(hmac.new(key, b"piisafe:session:" + session_id.encode(), hashlib.sha256).digest())
 
 
 class SessionCrypto:
