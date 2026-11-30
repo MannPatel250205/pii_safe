@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from piisafe import scoring
+from piisafe import scoring, telemetry
 from piisafe.exceptions import PolicyBlockError
 from piisafe.guard import PIISafeGuard
 from piisafe.models import Decision, Finding
@@ -143,8 +143,19 @@ class Processor:
             "csv": self._csv,
         }[fmt]
         # One lock + one flush for the whole file instead of per line.
-        with self.guard.exclusive():
-            handler(src, dst)
+        # One span for the whole file too: per-line spans would flood the exporter.
+        attrs = {"piisafe.hook": self.hook, "piisafe.session_id": self.guard.session_id,
+                 "piisafe.policy_id": self.policy_id, "piisafe.format": fmt}
+        with telemetry.span("piisafe.process", attrs, summarise=True) as sp:
+            with self.guard.exclusive():
+                handler(src, dst)
+            st = self.stats
+            telemetry.annotate(sp, {
+                "piisafe.records": st.records, "piisafe.records_with_pii": st.records_with_pii,
+                "piisafe.dropped": st.dropped, "piisafe.findings": sum(st.by_type.values()),
+                "piisafe.entity_types": sorted(st.by_type), "piisafe.max_risk": st.max_risk,
+                "piisafe.deferred": len(st.deferred),
+            })
         return self.stats
 
     # ---------------------------------------------------------------- helpers

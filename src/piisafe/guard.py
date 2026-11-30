@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from piisafe import actions, scoring
+from piisafe import actions, scoring, telemetry
 from piisafe import entities as E
 from piisafe.config import default_state_dir
 from piisafe.crypto import KeyManager, SessionCrypto
@@ -268,6 +268,8 @@ class PIISafeGuard:
         counts: dict[str, int] = {}
         with self.exclusive():
             out = self._restore_obj(out, allowed.restores, counts)
+        telemetry.annotate_tool({"piisafe.tool.aliases_restored": sum(counts.values()),
+                                 "piisafe.tool.restored_types": sorted(counts)})
         if counts:
             self.store.log_event(self.session_id, "tool_restore", {
                 "tool": tool_name, "aliases_restored": sum(counts.values()), "entity_types": sorted(counts),
@@ -281,8 +283,9 @@ class PIISafeGuard:
 
         No lock is held while the tool runs, so slow tools don't block the session.
         """
-        result = fn(**self.prepare_tool_call(tool_name, params, policy_id))
-        return self.on_tool_result(tool_name, result, policy_id)
+        with telemetry.tool_span(tool_name, self.session_id):
+            result = fn(**self.prepare_tool_call(tool_name, params, policy_id))
+            return self.on_tool_result(tool_name, result, policy_id)
 
     def wrap_tool(
         self, fn: Callable[..., Any], name: str | None = None, policy_id: str | None = None
@@ -299,8 +302,9 @@ class PIISafeGuard:
         if inspect.iscoroutinefunction(fn):
             @functools.wraps(fn)
             async def awrapper(**params: Any) -> Any:
-                result = await fn(**self.prepare_tool_call(tool_name, params, policy_id))
-                return self.on_tool_result(tool_name, result, policy_id)
+                with telemetry.tool_span(tool_name, self.session_id):
+                    result = await fn(**self.prepare_tool_call(tool_name, params, policy_id))
+                    return self.on_tool_result(tool_name, result, policy_id)
 
             return awrapper
 
@@ -389,7 +393,42 @@ class PIISafeGuard:
         source: str | None = None,
         line: int | None = None,
     ) -> SanitiseResult:
+        with telemetry.span("piisafe.sanitize", self._span_base(hook_type, policy_id)) as sp:
+            r = self._sanitize(text, hook_type, policy_id, field_hint, source, line)
+            if sp is not None:
+                telemetry.annotate(sp, {
+                    **self._span_findings(r.findings), "piisafe.text_length": len(text),
+                    "piisafe.risk_score": r.risk_score, "piisafe.residual_risk": r.residual_risk,
+                    **{f"piisafe.ms.{k}": round(v, 3) for k, v in self.latency.last.items()},
+                })
+            return r
+
+    def _span_base(self, hook_type: str, policy_id: str | None) -> dict[str, Any]:
+        return {"piisafe.hook": hook_type, "piisafe.session_id": self.session_id, "piisafe.policy_id": policy_id}
+
+    @staticmethod
+    def _span_findings(findings: Sequence[Finding]) -> dict[str, Any]:
+        actions_: dict[str, int] = {}
+        for f in findings:
+            actions_[f.action.value] = actions_.get(f.action.value, 0) + 1
+        return {
+            "piisafe.findings": len(findings),
+            "piisafe.entity_types": sorted({f.entity_type for f in findings}),
+            "piisafe.deferred": sum(1 for f in findings if f.decision is Decision.DEFERRED),
+            **{f"piisafe.action.{a}": n for a, n in actions_.items()},
+        }
+
+    def _sanitize(
+        self,
+        text: str,
+        hook_type: str,
+        policy_id: str | None,
+        field_hint: str | None,
+        source: str | None,
+        line: int | None,
+    ) -> SanitiseResult:
         t0 = time.perf_counter()
+        self.latency.last = {}
         audit_id = uuid.uuid4().hex
         with self.turn():
             text = normalize_text(text)
@@ -454,8 +493,10 @@ class PIISafeGuard:
     ) -> tuple[Any, list[Finding]]:
         """Sanitise a JSON-like structure. Field names act as entity hints."""
         collected: list[Finding] = []
-        with self.turn():
+        with telemetry.span("piisafe.sanitize", {**self._span_base(hook_type, policy_id), "piisafe.record": True},
+                            summarise=True) as sp, self.turn():
             out = self._walk(obj, None, hook_type, policy_id, source, line, collected)
+            telemetry.annotate(sp, self._span_findings(collected))
         return out, collected
 
     def _walk(
@@ -550,7 +591,8 @@ class PIISafeGuard:
 
     def reidentify(self, alias: str) -> dict[str, Any]:
         """Return the original value behind *alias*. Every call is logged."""
-        with self.exclusive():
+        with telemetry.span("piisafe.restore", {"piisafe.operation": "reidentify",
+                                                "piisafe.session_id": self.session_id}), self.exclusive():
             rec = self.registry.get(alias)
         self.store.log_event(self.session_id, "reidentify", {"alias": alias})
         return {
@@ -565,8 +607,12 @@ class PIISafeGuard:
     def restore(self, text: str) -> str:
         """Replace aliases in *text* (e.g. an LLM answer) with the original values."""
         counts: dict[str, int] = {}
-        with self.exclusive():
-            out = self._restore_text(text, lambda _t: True, counts)
+        with telemetry.span("piisafe.restore", {"piisafe.operation": "restore",
+                                                "piisafe.session_id": self.session_id}) as sp:
+            with self.exclusive():
+                out = self._restore_text(text, lambda _t: True, counts)
+            telemetry.annotate(sp, {"piisafe.aliases_restored": sum(counts.values()),
+                                    "piisafe.restored_types": sorted(counts)})
         self.store.log_event(self.session_id, "restore", {"aliases_restored": sum(counts.values())})
         return out
 

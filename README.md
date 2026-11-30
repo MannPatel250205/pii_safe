@@ -416,6 +416,22 @@ claude mcp add piisafe -- /path/to/piisafe/.venv/bin/piisafe mcp
 
 Add `PIISAFE_DATABASE_URL` / `PIISAFE_KEY_PROVIDER` to `env` to share state with a central deployment. Point the client at your MCP server with an absolute path to the venv's `piisafe`. The streamable-http transport has no authentication of its own, so keep it on localhost or behind an authenticating proxy.
 
+### Tracing (OpenTelemetry)
+
+`pip install -e ".[otel]"`, then configure a `TracerProvider` and exporter in your app as usual. PII-Safe's spans join your traces with no other setup:
+
+| Span | When | Main attributes |
+|---|---|---|
+| `piisafe.sanitize` | each hook call (`on_prompt`, `on_tool_call` …) | `piisafe.hook`, `piisafe.findings`, `piisafe.entity_types`, `piisafe.action.<action>`, `piisafe.risk_score`, `piisafe.ms.<stage>` |
+| `piisafe.tool` | each wrapped tool call; your tool's spans nest inside | `piisafe.tool.name`, `piisafe.tool.aliases_restored`, `piisafe.tool.restored_types` |
+| `piisafe.restore` | `restore`, `reidentify` | `piisafe.operation`, `piisafe.aliases_restored` |
+| `piisafe.process` | one per file run (no per-line spans) | `piisafe.records`, `piisafe.findings`, `piisafe.max_risk` |
+
+- **Spans never contain detected values.** They carry types, counts, scores, timings, tool names and the session id.
+- A policy block marks the span as an error, with `piisafe.blocked_types`.
+- If your own tool raises, only the exception's class name is recorded, because its message could hold real data.
+- Without a configured provider the cost is negligible. `PIISAFE_OTEL=off` turns spans off completely.
+
 ---
 
 ## 5. Keeping PII safe: checklist

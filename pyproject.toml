@@ -43,8 +43,9 @@ aws = ["boto3>=1.28"]
 langchain = ["langchain-core>=0.3"]
 langgraph = ["langgraph>=0.2", "langchain-core>=0.3"]
 mcp = ["mcp>=1.2"]
+otel = ["opentelemetry-api>=1.20"]   # spans; your app adds the SDK + exporter
 agents = ["piisafe[langchain,langgraph,mcp]"]
-dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "types-PyYAML", "httpx>=0.27", "moto[kms]>=5"]
+dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "types-PyYAML", "httpx>=0.27", "moto[kms]>=5", "opentelemetry-sdk>=1.20"]
 
 [project.scripts]
 piisafe = "piisafe.cli:main"

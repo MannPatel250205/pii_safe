@@ -430,8 +430,9 @@ Accuracy is the product. A privacy tool that leaks, or that destroys the logs, w
 
 - `on_tool_result` and `on_outbound` hooks, and per-tool restore (`tools:` in the policy, `guard.wrap_tool`, `guard.as_tool` for LangChain): done on 2026-11-30.
 
+- OpenTelemetry spans (`telemetry.py`; `piisafe.sanitize`, `piisafe.tool`, `piisafe.restore`, `piisafe.process`), with no values in attributes: done on 2026-11-30. Record walks and file runs open one summarising span and suppress the inner ones, through a context variable.
+
 Still to do:
-- OpenTelemetry spans from `telemetry.py`.
 - A Docker image and `docker-compose` with Ollama for end-to-end demos.
 
 ### Phase 3: backend service

@@ -30,6 +30,7 @@ from typing import Any
 from piisafe.exceptions import PIISafeError
 from piisafe.guard import PIISafeGuard
 from piisafe.models import Action
+from piisafe.telemetry import tool_span
 
 try:
     from langchain_core.callbacks import BaseCallbackHandler
@@ -154,12 +155,14 @@ def guard_tool(guard: PIISafeGuard, tool: BaseTool, policy_id: str | None = None
     name = tool.name
 
     def run(**params: Any) -> Any:
-        result = tool.invoke(guard.prepare_tool_call(name, params, policy_id))
-        return _tool_result(guard, name, result, policy_id)
+        with tool_span(name, guard.session_id):
+            result = tool.invoke(guard.prepare_tool_call(name, params, policy_id))
+            return _tool_result(guard, name, result, policy_id)
 
     async def arun(**params: Any) -> Any:
-        result = await tool.ainvoke(guard.prepare_tool_call(name, params, policy_id))
-        return _tool_result(guard, name, result, policy_id)
+        with tool_span(name, guard.session_id):
+            result = await tool.ainvoke(guard.prepare_tool_call(name, params, policy_id))
+            return _tool_result(guard, name, result, policy_id)
 
     return StructuredTool.from_function(
         func=run, coroutine=arun, name=name, description=tool.description,
